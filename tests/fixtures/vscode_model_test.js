@@ -68,4 +68,38 @@ assert.strictEqual(M.summary({ sandboxes_known: true, profiles: [] }).text, "age
 assert.strictEqual(M.fmtDur(3725), "1h02m");
 assert.strictEqual(M.fmtBytes(1536 * 1024 * 1024), "1.5G");
 assert.strictEqual(M.fmtCount(4757052), "4.8M");
+
+// per-file review: the files document, groups, the selection and stepping through it
+const A = "a".repeat(40), B = "b".repeat(40);
+const f = (path, extra = {}) => ({ path, old: null, status: "M", add: 1, del: 0, binary: false, old_blob: A, new_blob: B,
+  group: null, mark: null, ...extra });
+const doc = { profile: "amp", branch: "review/amp-x", workspace: "/ws", tip: A, base: B, error: null, files: [
+  f("src/a.c"), f("s/1.wav", { binary: true, group: "binary:.wav", add: null, del: null }), f("src/b.c", { mark: "accept" }),
+  f("yarn.lock", { group: "lockfiles" }), f("s/2.wav", { binary: true, group: "binary:.wav", mark: "bogus", new_blob: "../x" }),
+  f(""), f("src/new.c", { status: "A", old_blob: null }), { path: 7 }] };
+const pf = M.parseFiles(JSON.stringify(doc));
+assert.deepStrictEqual(pf.files.map(x => x.path), ["src/a.c", "s/1.wav", "src/b.c", "yarn.lock", "s/2.wav", "src/new.c"]);
+assert.strictEqual(pf.files[4].mark, null);                 // an unknown mark is no mark
+assert.strictEqual(pf.files[4].new_blob, null);             // nor is a blob id that isn't hex
+assert.throws(() => M.parseFiles(JSON.stringify({ ...doc, tip: "HEAD" })), /tip/);
+assert.throws(() => M.parseFiles(JSON.stringify({ ...doc, profile: "a;b" })), /profile/);
+assert.throws(() => M.parseFiles(JSON.stringify({ ...doc, error: "git failed" })), /git failed/);
+const lay = M.layout(pf.files);
+assert.deepStrictEqual(lay.loose.map(x => x.path), ["src/a.c", "src/b.c", "src/new.c"]);
+assert.deepStrictEqual(lay.groups.map(g => [g.label, g.files.length]), [["binary .wav", 2], ["lockfiles", 1]]);
+const checked = M.defaultChecked(pf.files);
+assert.deepStrictEqual([...checked], ["src/a.c", "src/b.c", "src/new.c"]);      // groups start unselected
+let q = M.queue(pf.files, checked);
+assert.deepStrictEqual(q.map(x => x.path), ["src/a.c", "src/b.c", "src/new.c"]);
+assert.strictEqual(M.nextUnreviewed(q, 0), 2);              // b.c is accepted already
+assert.strictEqual(M.nextUnreviewed(q, 2), 0);              // wraps
+assert.strictEqual(M.nextUnreviewed(q, -1), 0);
+checked.add("s/1.wav");
+q = M.queue(pf.files, checked);
+assert.deepStrictEqual(q.map(x => x.path), ["src/a.c", "src/b.c", "src/new.c", "s/1.wav"]);
+assert.strictEqual(M.nextUnreviewed(q.map(x => ({ ...x, mark: "accept" })), 1), -1);
+assert.deepStrictEqual(M.markCounts(pf.files), { files: 6, accept: 1, reject: 0, unreviewed: 5 });
+assert.deepStrictEqual(M.fileLabel(pf.files[0]), { name: "a.c", description: "M · +1 −0 · src" });
+assert.strictEqual(M.fileLabel(pf.files[1]).description, "M · binary · s");
+assert.strictEqual(M.fileLabel(f("x‮.c")).name, "x?.c");
 console.log("ok");

@@ -16,7 +16,9 @@ EXT = ROOT / "share" / "vscode"
 class ManifestTests(unittest.TestCase):
     def setUp(self):
         self.pkg = json.loads((EXT / "package.json").read_text())
-        self.src = re.sub(r"^\s*//.*$", "", (EXT / "extension.js").read_text(), flags=re.M)   # code, not comments
+        code = lambda f: re.sub(r"^\s*//.*$", "", (EXT / f).read_text(encoding="utf-8"), flags=re.M)   # not comments
+        self.review = code("review.js")
+        self.src = code("extension.js") + self.review
 
     def test_every_contributed_command_is_registered(self):
         ids = {c["command"] for c in self.pkg["contributes"]["commands"]}
@@ -31,6 +33,22 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(verbs, {"progress", "logs", "fetch", "up", "stop", "review", "code", "dashboard"})
         for bad in ("--force", "--start", '"down"', '"fresh"', '"run"', '"resume"'):
             self.assertNotIn(bad, self.src)
+
+    def test_review_runs_only_review_and_read_only_git(self):
+        calls = re.findall(r'runAgentbox\(\[\s*"([a-z]+)"', self.review)
+        self.assertEqual(set(calls), {"review"})
+        self.assertEqual(set(re.findall(r'"--[a-z-]+"', self.review)), {'"--files"', '"--json"', '"--tip"',
+                                                                       '"--mark"', '"--merge"', '"--delete"',
+                                                                       '"--no-pager"'})
+        self.assertEqual(set(re.findall(r'git\(ws, \["([a-z-]+)", "([a-z-]+)"', self.review)),
+                         {("cat-file", "-s"), ("cat-file", "blob")})
+        self.assertNotIn("shell", re.sub(r"agentbox\.cmd", "", self.review.split("function git(")[1].split("\n}\n")[0]))
+
+    def test_review_menus_use_registered_commands_and_a_context_key(self):
+        title = self.pkg["contributes"]["menus"]["editor/title"]
+        self.assertTrue(title and all("agentbox.reviewing" in m["when"] and "agentbox-git" in m["when"] for m in title))
+        for kb in self.pkg["contributes"]["keybindings"]:
+            self.assertIn("agentbox.reviewing", kb["when"])
 
     def test_files_exist(self):
         self.assertTrue((EXT / self.pkg["main"]).is_file())
@@ -112,6 +130,12 @@ class CommandTests(AgentboxTestCase):
 class ModelTests(unittest.TestCase):
     def test_model(self):
         r = REAL_RUN(["node", str(ROOT / "tests" / "fixtures" / "vscode_model_test.js"), str(EXT / "model.js")],
+                     capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "ok")
+
+    def test_review_commands_with_a_stub_vscode(self):
+        r = REAL_RUN(["node", str(ROOT / "tests" / "fixtures" / "vscode_review_test.js"), str(EXT)],
                      capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "ok")

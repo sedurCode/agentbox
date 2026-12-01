@@ -2367,7 +2367,7 @@ def cmd_code(prof: Profile, args) -> int:
 # Plain JavaScript, no build step: `vscode install` zips share/vscode into a .vsix (a zip with a manifest
 # and [Content_Types].xml; no node or vsce) and hands it to `code --install-extension`.
 VSCODE_EXT_DIR = SHARE_DIR / "vscode"
-VSCODE_EXT_FILES = ("package.json", "extension.js", "model.js", "README.md", "media/agentbox.svg")
+VSCODE_EXT_FILES = ("package.json", "extension.js", "model.js", "review.js", "README.md", "media/agentbox.svg")
 VSIX_CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension=".json" ContentType="application/json"/><Default Extension=".js" ContentType="application/javascript"/>
@@ -4845,6 +4845,7 @@ def cmd_dashboard(cfg: Config, args) -> int:
     if interactive:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             die("--interactive needs a terminal; use --watch or --json otherwise", EXIT_USAGE)
+        need_curses("use `agentbox dashboard --watch`, the VS Code extension (`agentbox vscode install`), or WSL")
         return dashboard_ui(lambda: collect_dashboard(cfg), args.interval, RexStatus(rex_wanted()))
     tty = sys.stdout.isatty()
     st = Style(tty and "NO_COLOR" not in os.environ)
@@ -5992,7 +5993,7 @@ def review_profile(prof: Profile, names, states=_FETCH) -> dict:
         return {"profile": prof.name, "kind": kind, "branch": branch, "ref": ref, "status": status, "tip": tip,
                 "ahead": ahead, "title": (job or {}).get("title"), "when": when, "job": job,
                 "latest": bool(job) and job.get("id") == latest, "target": target, "head": head,
-                "workspace": str(repo), "vm": out["vm"]}
+                "workspace": str(repo), "vm": out["vm"], "marks": str(prof.state / REVIEW_MARKS_FILE.format(prof.name))}
     items = []
     for short, (tip, when) in branches.items():
         mine = [j for j in jobs if fetch_defaults(prof.name, j)["branch"] == short]
@@ -6178,9 +6179,10 @@ def review_detail(item: dict) -> dict:
     if base:
         num = rgit(repo, "diff", *REVIEW_RENDER, "-M", "--numstat", "-z", base, "--")
         pat = rgit(repo, "diff", *REVIEW_RENDER, "-M", base, "--", cap=REVIEW_DIFF_BYTES)
-    else:
-        num = rgit(repo, "show", *REVIEW_RENDER, "-M", "--format=", "--numstat", "-z", tip, "--")
-        pat = rgit(repo, "show", *REVIEW_RENDER, "-M", "--format=", "-p", tip, "--", cap=REVIEW_DIFF_BYTES)
+    else:           # no target commit yet: everything on the branch, against the empty tree (as review_files)
+        tree = review_base(item) or tip
+        num = rgit(repo, "diff", *REVIEW_RENDER, "-M", "--numstat", "-z", tree, tip, "--")
+        pat = rgit(repo, "diff", *REVIEW_RENDER, "-M", tree, tip, "--", cap=REVIEW_DIFF_BYTES)
     err = next((f"git failed: {_rerr(r)}" for r in (log, num, pat) if r.returncode != 0), None)
     return {"commits": parse_log_z(log.stdout), "view": review_view(parse_numstat_z(num.stdout), parse_patch(pat.stdout)),
             "error": err, "base": base}
@@ -6195,6 +6197,175 @@ def review_commit_view(item: dict, commit: str) -> dict:
     num = rgit(repo, "show", *flags, "--numstat", "-z", commit, "--")
     pat = rgit(repo, "show", *flags, "-p", commit, "--", cap=REVIEW_DIFF_BYTES)
     return review_view(parse_numstat_z(num.stdout), parse_patch(pat.stdout))
+
+
+# -- per-file review: the file list with groups and the owner's marks. A mark is bookkeeping only (like a pull
+# request's "viewed"): merge still takes the whole branch. Marks are kept per profile in its state directory,
+# keyed by branch and path, with the blob they were made on; a file the agent changes since is unreviewed again.
+REVIEW_MARKS = ("accept", "reject")
+REVIEW_MARKS_FILE = "review-marks-{}.json"
+REVIEW_LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+                    "cargo.lock", "poetry.lock", "uv.lock", "pipfile.lock", "gemfile.lock", "composer.lock",
+                    "go.sum", "flake.lock", "packages.lock.json", "podfile.lock", "pubspec.lock", "mix.lock"}
+_ZERO_OID = re.compile(r"\A0+\Z")
+
+
+def parse_raw_z(data: bytes) -> list[dict]:
+    """`git diff --raw -z`: ":<mode> <mode> <old> <new> <status>\\0<path>\\0", or for a rename or copy
+    "...R<score>\\0<old path>\\0<new path>\\0". Blob ids of all zeros (an added or deleted side) are None."""
+    toks = (data or b"").split(b"\0")
+    out, i = [], 0
+    while i < len(toks):
+        head = toks[i]
+        i += 1
+        if not head.startswith(b":"):
+            continue
+        parts = head[1:].split(b" ")
+        if len(parts) != 5 or i >= len(toks):
+            break
+        ob, nb, st = (p.decode("ascii", "replace") for p in parts[2:5])
+        old = None
+        if st[:1] in ("R", "C"):
+            if i + 1 >= len(toks):
+                break
+            old, path = toks[i], toks[i + 1]
+            i += 2
+        else:
+            path = toks[i]
+            i += 1
+        out.append({"path": _fsname(path), "old": _fsname(old) if old is not None else None, "status": st[:1],
+                    "old_blob": None if _ZERO_OID.match(ob) else ob, "new_blob": None if _ZERO_OID.match(nb) else nb})
+    return out
+
+
+def review_group(f: dict) -> str | None:
+    """The group a file is collapsed into, or None for a file reviewed on its own: "lockfiles", or
+    "binary:<.ext>" (lowercase; "binary:" for none) for a binary file."""
+    name = f["path"].rsplit("/", 1)[-1].lower()
+    if name in REVIEW_LOCKFILES:
+        return "lockfiles"
+    if f.get("binary"):
+        stem, dot, ext = name.rpartition(".")
+        return "binary:" + (f".{ext}" if dot and stem else "")
+    return None
+
+
+def review_group_label(group: str) -> str:
+    return group if not group.startswith("binary:") else f"binary {group[7:] or '(no extension)'}"
+
+
+def review_marks_path(item: dict) -> Path | None:
+    p = item.get("marks")
+    return Path(p) if isinstance(p, str) and p else None
+
+
+def review_marks_read(path: Path | None) -> dict:
+    """{branch: {path: {"mark", "blob"}}}; {} if missing or unreadable."""
+    try:
+        d = json.loads(path.read_text(encoding="utf-8")) if path else {}
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _mark_blob(f: dict) -> str | None:
+    return f.get("new_blob") or f.get("old_blob")
+
+
+def review_base(item: dict) -> str | None:
+    """The diff's left side: the merge base of target and branch, or the empty tree if there is no target."""
+    repo, tip, head = item["workspace"], item.get("tip"), item.get("head")
+    if head:
+        return _commit(_rtext(rgit(repo, "merge-base", head, tip)))
+    r = rgit(repo, "hash-object", "-t", "tree", "--stdin")       # stdin is /dev/null: the empty tree
+    oid = _rtext(r)
+    return oid if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) else None
+
+
+def review_files(item: dict) -> dict:
+    """The branch's files against review_base: status, counts, blobs, group and the owner's current mark.
+    Never raises; `error` says what went wrong."""
+    out = {"profile": item.get("profile"), "branch": item.get("branch"), "workspace": item.get("workspace"),
+           "tip": item.get("tip"), "head": item.get("head"), "base": None, "files": [], "error": None}
+    if item.get("kind") != "branch" or not _commit(item.get("tip")):
+        out["error"] = "not a fetched review branch"
+        return out
+    base = review_base(item)
+    if not base:
+        out["error"] = "could not find the merge base"
+        return out
+    out["base"] = base
+    repo, tip = item["workspace"], item["tip"]
+    raw = rgit(repo, "diff", *REVIEW_RENDER, "-M", "--raw", "--no-abbrev", "-z", base, tip, "--")
+    num = rgit(repo, "diff", *REVIEW_RENDER, "-M", "--numstat", "-z", base, tip, "--")
+    bad = next((r for r in (raw, num) if r.returncode != 0), None)
+    if bad:
+        out["error"] = f"git failed: {_rerr(bad)}"
+        return out
+    counts = {f["path"]: f for f in parse_numstat_z(num.stdout)}
+    marks = review_marks_read(review_marks_path(item)).get(item["branch"])
+    marks = marks if isinstance(marks, dict) else {}
+    for r in parse_raw_z(raw.stdout):
+        n = counts.get(r["path"]) or {}
+        f = r | {"add": n.get("add"), "del": n.get("del"), "binary": bool(n.get("binary"))}
+        m = marks.get(f["path"])
+        f["mark"] = m["mark"] if isinstance(m, dict) and m.get("mark") in REVIEW_MARKS \
+            and m.get("blob") == _mark_blob(f) else None
+        f["group"] = review_group(f)
+        out["files"].append(f)
+    return out
+
+
+def review_file_counts(files: list[dict]) -> dict:
+    c = {"files": len(files), "accept": 0, "reject": 0, "unreviewed": 0}
+    for f in files:
+        c[f.get("mark") or "unreviewed"] += 1
+    return c
+
+
+def review_mark(item: dict, mark: str | None, paths) -> dict:
+    """Set (accept / reject) or clear (None) the owner's mark on `paths` of the item's branch, as of the files'
+    current blobs. Paths not in the diff are ignored. Returns review_files after, with `marked`: how many."""
+    if mark is not None and mark not in REVIEW_MARKS:
+        raise ValueError(f"not a mark: {mark!r}")
+    cur = review_files(item)
+    path = review_marks_path(item)
+    if cur["error"] or path is None:
+        return cur | {"marked": 0, "error": cur["error"] or "no place to keep marks"}
+    want = {p for p in paths if isinstance(p, str)}
+    data = review_marks_read(path)
+    mine = data.get(item["branch"])
+    mine = {k: v for k, v in mine.items() if isinstance(v, dict)} if isinstance(mine, dict) else {}
+    by_path = {f["path"]: f for f in cur["files"]}
+    n = 0
+    for p in want & by_path.keys():
+        if mark is None:
+            mine.pop(p, None)
+        else:
+            mine[p] = {"mark": mark, "blob": _mark_blob(by_path[p])}
+        by_path[p]["mark"] = mark
+        n += 1
+    mine = {p: v for p, v in mine.items() if p in by_path}     # drop files no longer in the diff
+    if mine:
+        data[item["branch"]] = mine
+    else:
+        data.pop(item["branch"], None)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, json.dumps(data, indent=1, sort_keys=True) + "\n", 0o600)
+    except OSError as e:
+        return cur | {"marked": 0, "error": f"could not save marks: {e.strerror or e}"}
+    return cur | {"marked": n}
+
+
+def review_files_public(rf: dict) -> dict:
+    """`review --files --json`: review_files plus counts and the groups in first-seen order."""
+    groups = {}
+    for f in rf["files"]:
+        if f["group"]:
+            g = groups.setdefault(f["group"], {"key": f["group"], "label": review_group_label(f["group"]), "count": 0})
+            g["count"] += 1
+    return rf | {"counts": review_file_counts(rf["files"]), "groups": list(groups.values())}
 
 
 # -- the actions that change something
@@ -6402,8 +6573,12 @@ REVIEW_TYPED_MAX = 64
 REVIEW_HELP = [("↑ ↓  j k", "select an item, or scroll the tab (← → or a click: list / tab)"),
                ("Tab  1 2 3", "Overview, Commits, Files and diff"),
                ("PgUp PgDn", "page; Home End: first / last"), ("Enter", "on a commit: its diff in the Files tab"),
-               ("a", "back to the whole diff"), ("n  N", "next / previous file"), ("]  [", "next / previous hunk"),
-               ("/", "search the diff (Enter on an empty search repeats it)"), ("w", "wrap long lines"),
+               ("n  N", "next / previous file (or group of binary files and lockfiles)"),
+               ("Enter", "on a group: list its files"), ("]  [", "next / previous hunk"),
+               ("a  x  u", "accept / reject / clear the file or group, then on to the next unreviewed one"),
+               ("", "(marks are your notes only: m still merges the whole branch)"),
+               ("A", "back to the whole branch after a commit's diff"),
+               ("/", "search every file's diff (Enter on an empty search repeats it)"), ("w", "wrap long lines"),
                ("f", "fetch a job's branch: agentbox fetch (asks first)"),
                ("m", "merge into the target (asks first; never rebases, resets, forces or pushes)"),
                ("d", "delete a merged review branch: git branch -d (asks first)"),
@@ -6418,12 +6593,14 @@ def review_key_of(item: dict | None):
 
 def review_new_ui(size=(80, 24), tab: bool = False) -> dict:
     """The UI state. `items` the list, `sel`/`top` its selection and scroll, `tab` 0-2, `focus` list | pane,
-    per-item scrolls (`otop` overview, `csel`/`ctop` commits, `ftop` file list, `dtop` diff), `source` None (the
+    per-item scrolls (`otop` overview, `csel`/`ctop` commits, `ftop` file list, `dtop` diff), `frow` the file
+    list's selected row and `opened` the groups listed file by file (review_rows), `source` None (the
     target...branch diff) or a commit id, `mode` list | help | box | fetch | nofetch | merge | mergetyped |
     delete | search, `target` the item a question is about, `check` its review_merge_check, `typed` text typed
     so far, `query` the last search. `tab_ok`: `t` opens a Rex tab."""
     return {"items": [], "sel": 0, "top": 0, "size": tuple(size), "tab": 0, "focus": "list", "otop": 0, "csel": 0,
-            "ctop": 0, "ftop": 0, "dtop": 0, "source": None, "wrap": False, "mode": "list", "target": None,
+            "ctop": 0, "ftop": 0, "dtop": 0, "frow": 0, "opened": (), "source": None, "wrap": False, "mode": "list",
+            "target": None,
             "check": None, "typed": "", "query": "", "msg": "", "box": None, "busy": False, "error": "",
             "tab_ok": tab}
 
@@ -6483,7 +6660,7 @@ def review_set_items(rv: dict, items: list) -> dict:
 
 
 def _rv_item_reset(rv: dict) -> dict:
-    return {**rv, "otop": 0, "csel": 0, "ctop": 0, "ftop": 0, "dtop": 0, "source": None}
+    return {**rv, "otop": 0, "csel": 0, "ctop": 0, "ftop": 0, "dtop": 0, "frow": 0, "opened": (), "source": None}
 
 
 def _rv_follow(rv: dict, sel: int, keep: bool = False) -> dict:
@@ -6509,18 +6686,95 @@ def _cur_file(starts: list, dtop: int) -> int:
     return i
 
 
-def _rv_diff_to(rv: dict, dtop: int, view: dict, rects) -> dict:
-    """Scroll the diff to line dtop and keep the file it is in visible in the file list."""
-    lines = len(view.get("lines") or [])
+def review_rows(view: dict, opened=()) -> list[tuple]:
+    """The Files tab's list: ("file", i, None) for each file reviewed on its own, in diff order, then for each
+    group (review_group, first seen first) ("group", key, [i, ...]) followed, if the group is open, by
+    ("file", i, key) for its files. i indexes view["files"]."""
+    rows, groups = [], {}
+    for i, f in enumerate(view.get("files") or []):
+        g = review_group(f)
+        if g:
+            groups.setdefault(g, []).append(i)
+        else:
+            rows.append(("file", i, None))
+    for g, idx in groups.items():
+        rows.append(("group", g, idx))
+        if g in opened:
+            rows += [("file", i, g) for i in idx]
+    return rows
+
+
+def _row_files(row) -> list[int]:
+    return [row[1]] if row[0] == "file" else list(row[2])
+
+
+def _review_glyph(mark, ascii_: bool) -> tuple[str, str]:
+    if mark == "accept":
+        return ("*" if ascii_ else "✓"), "green"
+    if mark == "reject":
+        return ("x" if ascii_ else "✗"), "red"
+    return ("." if ascii_ else "·"), "dim"
+
+
+def review_shown(rv: dict, view: dict, rows: list, finfo: dict | None, ascii_: bool = False) -> dict:
+    """What the diff pane shows for the selected row, in review_view's shape: that file's part of the diff,
+    or a group's files with their marks."""
+    empty = {"files": [], "lines": [], "starts": [], "hunks": []}
+    if not rows:
+        return empty
+    row = rows[max(0, min(rv.get("frow", 0), len(rows) - 1))]
+    files, starts, lines = view.get("files") or [], view.get("starts") or [], view.get("lines") or []
+    if row[0] == "file":
+        i = row[1]
+        if i >= len(starts):
+            return empty
+        s, e = starts[i], (starts[i + 1] if i + 1 < len(starts) else len(lines))
+        return {"files": [files[i]], "lines": lines[s:e], "starts": [0],
+                "hunks": [h - s for h in view.get("hunks") or [] if s <= h < e]}
+    finfo = finfo or {}
+    marks = [(finfo.get(files[i]["path"]) or {}).get("mark") for i in row[2]]
+    out = [("file", f"{review_group_label(row[1])}: {len(row[2])} file{'s' if len(row[2]) != 1 else ''}, "
+                    f"{marks.count('accept')} accepted, {marks.count('reject')} rejected"),
+           ("note", "a accepts them all, x rejects them all, u clears; Enter lists them one by one"), ("ctx", "")]
+    for i, m in zip(row[2], marks):
+        f = files[i]
+        st = (finfo.get(f["path"]) or {}).get("status") or " "
+        name = f"{f['old']} -> {f['path']}" if f.get("old") else f["path"]
+        out.append(("ctx", f" {_review_glyph(m, ascii_)[0]} {st} {name}"))
+    return {"files": [], "lines": out, "starts": [0], "hunks": []}
+
+
+def _rv_scroll(rv: dict, dtop: int, shown: dict, rects) -> dict:
+    """Scroll the diff pane to line dtop of what it shows: no further than its last page, or with wrap on (a
+    line may take several rows) no further than its last line."""
+    lines = len(shown.get("lines") or [])
     dh = rects["diff"][3] if rects else 10
-    dtop = max(0, min(dtop, max(0, lines - 1)))
-    rv = {**rv, "dtop": dtop}
-    if rects and view.get("starts"):
-        cur, fh = _cur_file(view["starts"], dtop), max(1, rects["files"][3])
-        ftop = rv["ftop"]
-        ftop = cur if cur < ftop else (cur - fh + 1 if cur >= ftop + fh else ftop)
-        rv["ftop"] = max(0, ftop)
-    return rv if lines > dh or dtop <= max(0, lines - dh) else {**rv, "dtop": max(0, lines - dh)}
+    last = lines - 1 if rv.get("wrap") else lines - dh
+    return {**rv, "dtop": max(0, min(dtop, last, lines - 1))}
+
+
+def _rv_frow(rv: dict, frow: int, rows: list, rects) -> dict:
+    """Select row `frow` of the file list (the diff pane starts at its top) and scroll the list to it."""
+    frow = max(0, min(frow, len(rows) - 1)) if rows else 0
+    fh = max(1, rects["files"][3]) if rects else 10
+    ftop = rv["ftop"]
+    ftop = frow if frow < ftop else (frow - fh + 1 if frow >= ftop + fh else ftop)
+    return {**rv, "frow": frow, "dtop": 0, "ftop": max(0, min(ftop, max(0, len(rows) - fh)))}
+
+
+def _rv_next_unreviewed(rows: list, view: dict, finfo: dict, frow: int, done) -> int | None:
+    """The first row after `frow` (wrapping) with a file that has no mark and is not in `done`."""
+    files = view.get("files") or []
+
+    def open_(i):
+        p = files[i]["path"]
+        return p not in done and not (finfo.get(p) or {}).get("mark")
+    n = len(rows)
+    for k in range(1, n):
+        r = (frow + k) % n
+        if any(open_(i) for i in _row_files(rows[r])):
+            return r
+    return None
 
 
 def review_search(lines: list, query: str, start: int, back: bool = False) -> int | None:
@@ -6558,12 +6812,14 @@ def review_key(rv: dict, key, ctx: dict | None = None) -> tuple[dict, tuple | No
     """(UI state, key, what is loaded) -> (new state, action or None). ctx: {"commits": [...], "view": the diff
     shown}. Keys as for dash_key, plus "left", "right", "tab", "btab". Actions: ("quit",), ("refresh",),
     ("redraw",), ("merge_check", item) (the loop checks the workspace, then calls review_merge_prompt),
-    ("code", item), ("shell", item), and only after a question was answered: ("fetch", item) after y,
+    ("code", item), ("shell", item), ("mark", item, "accept" | "reject" | None, [path, ...]) (marks are notes;
+    they change no branch), and only after a question was answered: ("fetch", item) after y,
     ("merge", item, True) after y to a fast-forward, ("merge", item, False) after typing "merge" for a merge
     commit, ("delete", item) after y to a merged item."""
     ctx = ctx or {}
     view = ctx.get("view") or {}
     commits = ctx.get("commits") or []
+    finfo = ctx.get("finfo") or {}
     rv = {**rv, "msg": ""}
     items, mode = rv["items"], rv["mode"]
     n = len(items)
@@ -6585,7 +6841,11 @@ def review_key(rv: dict, key, ctx: dict | None = None) -> tuple[dict, tuple | No
         if how == "cancel":
             return {**done, "msg": "merge cancelled"}, None
         return rv, None
-    rects = review_rects(rv, len(view.get("files") or []))
+    rows = review_rows(view, rv["opened"])
+    rects = review_rects(rv, len(rows))
+    shown = review_shown(rv, view, rows, finfo)
+    row = rows[min(rv["frow"], len(rows) - 1)] if rows else None
+    starts = view.get("starts") or []
     if mode == "search":
         rv, how = _rv_typed(rv, key)
         if how == "cancel":
@@ -6594,10 +6854,19 @@ def review_key(rv: dict, key, ctx: dict | None = None) -> tuple[dict, tuple | No
             return rv, None
         q = rv["typed"] or rv["query"]
         rv = {**rv, "mode": "list", "typed": "", "query": q}
-        hit = review_search(view.get("lines") or [], q, rv["dtop"])
+        at = starts[row[1]] + rv["dtop"] if row and row[0] == "file" and row[1] < len(starts) else -1
+        hit = review_search(view.get("lines") or [], q, at)
         if hit is None:
             return {**rv, "msg": f"not found: {q}" if q else ""}, None
-        return {**_rv_diff_to(rv, hit, view, rects), "msg": f"/{q}"}, None
+        i = _cur_file(starts, hit)
+        g = next((r[1] for r in rows if r[0] == "group" and i in r[2]), None)
+        if g and g not in rv["opened"]:
+            rv = {**rv, "opened": (*rv["opened"], g)}
+            rows = review_rows(view, rv["opened"])
+            rects = review_rects(rv, len(rows))
+        r = next((k for k, x in enumerate(rows) if x[0] == "file" and x[1] == i), 0)
+        rv = _rv_frow(rv, r, rows, rects)
+        return {**_rv_scroll(rv, hit - starts[i], review_shown(rv, view, rows, finfo), rects), "msg": f"/{q}"}, None
     if mode in ("help", "box", "nofetch"):
         return {**rv, "mode": "list", "target": None, "box": None}, ("quit",) if key in ("q", "ctrl-c") else None
     if key in ("q", "Q", "ctrl-c"):
@@ -6617,7 +6886,7 @@ def review_key(rv: dict, key, ctx: dict | None = None) -> tuple[dict, tuple | No
     if key == "w":
         return {**rv, "wrap": not rv["wrap"], "msg": "wrap on" if not rv["wrap"] else "wrap off"}, None
     if isinstance(key, tuple):
-        return _rv_mouse(rv, key, rects, view, commits, ctx.get("detail"))
+        return _rv_mouse(rv, key, rects, view, commits, ctx.get("detail"), rows, shown)
     moves = {"up": -1, "k": -1, "down": 1, "j": 1}
     lay_list = rects["list"][3] // 2 if rects else 1
     if rv["focus"] == "list" or not item:
@@ -6644,34 +6913,55 @@ def review_key(rv: dict, key, ctx: dict | None = None) -> tuple[dict, tuple | No
                 return {**rv, "csel": csel, "ctop": max(0, ctop)}, None
             if key == "enter" and commits:
                 c = commits[max(0, min(rv["csel"], len(commits) - 1))]
-                return {**rv, "tab": 2, "source": c["hash"], "dtop": 0, "ftop": 0,
-                        "msg": f"commit {c['hash'][:9]}: a shows the whole diff again"}, None
+                return {**rv, "tab": 2, "source": c["hash"], "dtop": 0, "ftop": 0, "frow": 0, "opened": (),
+                        "msg": f"commit {c['hash'][:9]}: A shows the whole branch again"}, None
         else:
             dh = rects["diff"][3] if rects else 10
             step = {**moves, "pgup": -dh, "pgdn": dh, "home": -10 ** 9, "g": -10 ** 9, "end": 10 ** 9, "G": 10 ** 9}
             if key in step:
-                return _rv_diff_to(rv, rv["dtop"] + step[key], view, rects), None
+                return _rv_scroll(rv, rv["dtop"] + step[key], shown, rects), None
+            if key == "enter" and row and row[0] == "group":
+                op = rv["opened"]
+                op = tuple(g for g in op if g != row[1]) if row[1] in op else (*op, row[1])
+                return {**rv, "opened": op}, None
     if key in ("n", "N", "]", "["):
         if rv["tab"] != 2:
             return {**rv, "tab": 2, "focus": "pane"}, None
-        starts, hunks, d = view.get("starts") or [], view.get("hunks") or [], rv["dtop"]
-        if key == "n":
-            nxt = next((s for s in starts if s > d), None)
-        elif key == "N":
-            nxt = next((s for s in reversed(starts) if s < d), None)
-        elif key == "]":
-            nxt = next((s for s in hunks if s > d), None)
-        else:
-            nxt = next((s for s in reversed(hunks) if s < d), None)
-        if nxt is None:
-            return {**rv, "msg": "no more files" if key in "nN" else "no more hunks"}, None
-        return _rv_diff_to({**rv, "focus": "pane"}, nxt, view, rects), None
+        rv = {**rv, "focus": "pane"}
+        if key in ("n", "N"):
+            r = rv["frow"] + (1 if key == "n" else -1)
+            if not 0 <= r < len(rows):
+                return {**rv, "msg": "no more files"}, None
+            return _rv_frow(rv, r, rows, rects), None
+        hunks, d = shown.get("hunks") or [], rv["dtop"]
+        nxt = next((h for h in hunks if h > d), None) if key == "]" else next((h for h in reversed(hunks) if h < d), None)
+        moved = _rv_scroll(rv, nxt, shown, rects) if nxt is not None else rv
+        if moved["dtop"] == d:                  # none, or the rest are on the last page, already in view
+            return {**rv, "msg": "no more hunks in this file"}, None
+        return moved, None
     if key == "/":
         return {**rv, "tab": 2, "focus": "pane", "mode": "search", "typed": ""}, None
-    if key == "a":
-        return ({**rv, "source": None, "dtop": 0, "ftop": 0, "msg": "the whole diff"}, None) if rv["source"] else (rv, None)
+    if key == "A":
+        return ({**_rv_item_reset(rv), "tab": 2, "msg": "the whole branch"}, None) if rv["source"] else (rv, None)
     if item is None:
         return rv, None
+    if key in ("a", "x", "u"):
+        mark = {"a": "accept", "x": "reject", "u": None}[key]
+        if rv["tab"] != 2:
+            return {**rv, "msg": "a / x / u mark files in the Files and diff tab (3)"}, None
+        if item.get("kind") != "branch":
+            return {**rv, "msg": "fetch it first (f): there are no files to mark yet"}, None
+        if rv["source"]:
+            return {**rv, "msg": "marks are for the whole branch: A shows it"}, None
+        if not row or not finfo:
+            return {**rv, "msg": "no files to mark"}, None
+        files = view.get("files") or []
+        paths = [files[i]["path"] for i in _row_files(row) if i < len(files)]
+        nxt = _rv_next_unreviewed(rows, view, finfo, rv["frow"], set(paths)) if mark else None
+        rv = _rv_frow(rv, nxt, rows, rects) if nxt is not None else rv
+        if mark and nxt is None:
+            rv = {**rv, "msg": "every file has a mark now"}
+        return rv, ("mark", item, mark, paths)
     st = item.get("status")
     if key == "f":
         if st != "not_fetched":
@@ -6698,7 +6988,7 @@ def review_key(rv: dict, key, ctx: dict | None = None) -> tuple[dict, tuple | No
     return rv, None
 
 
-def _rv_mouse(rv: dict, key, rects, view: dict, commits: list, ctx_detail=None) -> tuple[dict, tuple | None]:
+def _rv_mouse(rv: dict, key, rects, view: dict, commits: list, ctx_detail=None, rows=(), shown=None) -> tuple[dict, tuple | None]:
     if not rects:
         return rv, None
     kind, *rest = key
@@ -6717,10 +7007,12 @@ def _rv_mouse(rv: dict, key, rects, view: dict, commits: list, ctx_detail=None) 
             return rv, None
         if rv["tab"] == 2 and _inside(rects["files"], x, y):
             i = rv["ftop"] + y - rects["files"][1]
-            starts = view.get("starts") or []
-            if i < len(starts):
-                return _rv_diff_to({**rv, "focus": "pane"}, starts[i], view, rects) | {"ftop": rv["ftop"]}, None
-            return {**rv, "focus": "pane"}, None
+            if i >= len(rows):
+                return {**rv, "focus": "pane"}, None
+            if i == rv["frow"] and rows[i][0] == "group":       # a second click opens or closes the group
+                op, g = rv["opened"], rows[i][1]
+                return {**rv, "focus": "pane", "opened": tuple(x for x in op if x != g) if g in op else (*op, g)}, None
+            return _rv_frow({**rv, "focus": "pane"}, i, rows, rects), None
         if rv["tab"] == 1 and _inside(rects["content"], x, y):
             i = rv["ctop"] + y - rects["content"][1]
             return ({**rv, "csel": i, "focus": "pane"} if i < len(commits) else {**rv, "focus": "pane"}), None
@@ -6733,10 +7025,9 @@ def _rv_mouse(rv: dict, key, rects, view: dict, commits: list, ctx_detail=None) 
             vis = max(1, rects["list"][3] // 2)
             return {**rv, "top": max(0, min(rv["top"] + step, max(0, n - vis)))}, None
         if rv["tab"] == 2 and _inside(rects["files"], x, y):
-            nf = len(view.get("files") or [])
-            return {**rv, "ftop": max(0, min(rv["ftop"] + step, max(0, nf - rects["files"][3])))}, None
+            return {**rv, "ftop": max(0, min(rv["ftop"] + step, max(0, len(rows) - rects["files"][3])))}, None
         if rv["tab"] == 2 and _inside(rects["pane"], x, y):
-            return {**rv, "dtop": max(0, min(rv["dtop"] + 3 * step, max(0, len(view.get("lines") or []) - rects["diff"][3])))}, None
+            return _rv_scroll(rv, rv["dtop"] + 3 * step, shown or {}, rects), None
         if rv["tab"] == 1 and _inside(rects["pane"], x, y):
             ch = rects["content"][3]
             return {**rv, "ctop": max(0, min(rv["ctop"] + 3 * step, max(0, len(commits) - ch)))}, None
@@ -6805,8 +7096,9 @@ def _wrap_cells(text: str, width: int) -> list[str]:
     return out
 
 
-def review_overview(item: dict, detail: dict | None, w: int, now: float, ascii_: bool = False) -> list:
-    """Unclipped segment lists for the Overview tab."""
+def review_overview(item: dict, detail: dict | None, w: int, now: float, ascii_: bool = False,
+                    marks: dict | None = None) -> list:
+    """Unclipped segment lists for the Overview tab. marks: review_file_counts of the branch's files."""
     job = item.get("job") or {}
     g, _, style, label, _ = REVIEW_STATUSES[item["status"]]
     L = [[(item.get("title") or ("(no job recorded for this branch)" if not job else "(no title)"), "bold")],
@@ -6835,6 +7127,11 @@ def review_overview(item: dict, detail: dict | None, w: int, now: float, ascii_:
         L.append([(f"{nc}{'+' if nc >= REVIEW_LOG_MAX else ''} commit{'s' if nc != 1 else ''}, "
                    f"{nf} file{'s' if nf != 1 else ''} changed, ", "bold"),
                   (f"+{v['add']}", "green"), (" ", ""), (f"{'-' if ascii_ else '−'}{v['del']}", "red")])
+        if marks and marks.get("files"):
+            L.append([("reviewed  ", "dim"), (f"{marks['accept']} accepted", "green" if marks["accept"] else "dim"),
+                      (" · ", "dim"), (f"{marks['reject']} rejected", "red" if marks["reject"] else "dim"),
+                      (" · ", "dim"), (f"{marks['unreviewed']} unreviewed", "yellow" if marks["unreviewed"] else "dim"),
+                      ("   (a / x / u in Files and diff)", "dim")])
         if detail.get("error"):
             L.append([(detail["error"], "red")])
     elif item["kind"] == "job":
@@ -6906,19 +7203,35 @@ def review_diff_lines(view: dict, rv: dict, w: int, h: int, ascii_: bool) -> lis
     return out
 
 
-def review_file_lines(view: dict, rv: dict, w: int, h: int, ascii_: bool) -> list:
+def review_file_lines(view: dict, rv: dict, w: int, h: int, ascii_: bool, finfo: dict | None = None,
+                      rows: list | None = None) -> list:
+    """The file list: a pointer on the selected row, each file's mark (finfo: path -> review_files' file),
+    counts and name; a group as one row with how many of its files have which mark."""
     files = view.get("files") or []
-    if not files:
+    rows = review_rows(view, rv.get("opened", ())) if rows is None else rows
+    if not rows:
         return [dash_line([(" no files changed", "dim")], w)]
-    cur = _cur_file(view.get("starts") or [0], rv["dtop"])
+    finfo = finfo or {}
     out = []
-    for i in range(rv["ftop"], min(len(files), rv["ftop"] + h)):
-        f = files[i]
-        sel = "bold" if i == cur else ""
-        mark = (">" if ascii_ else "▸") if i == cur else " "
-        name = f"{f['old']} -> {f['path']}" if f.get("old") else f["path"]
-        cnt = [("  binary ", "dim")] if f["binary"] else [(f"{'+' + str(f['add']):>6}", "green"), (f" {'-' + str(f['del']):<6} ", "red")]
-        out.append(dash_line([(mark, sel)] + cnt + [(name, sel)], w, ascii_))
+    for r in range(rv["ftop"], min(len(rows), rv["ftop"] + h)):
+        row = rows[r]
+        sel = "bold" if r == rv.get("frow", 0) else ""
+        ptr = (">" if ascii_ else "▸") if sel else " "
+        if row[0] == "file":
+            f = files[row[1]]
+            g, gs = _review_glyph((finfo.get(f["path"]) or {}).get("mark"), ascii_)
+            name = ("  " if row[2] else "") + (f"{f['old']} -> {f['path']}" if f.get("old") else f["path"])
+            cnt = [("  binary      ", "dim")] if f["binary"] else \
+                [(f"{'+' + str(f['add']):>6}", "green"), (f" {'-' + str(f['del']):<6} ", "red")]
+            out.append(dash_line([(ptr, sel), (g, gs)] + cnt + [(name, sel)], w, ascii_))
+            continue
+        marks = [(finfo.get(files[i]["path"]) or {}).get("mark") for i in row[2]]
+        a, x = marks.count("accept"), marks.count("reject")
+        g, gs = _review_glyph("reject" if x else "accept" if a == len(marks) else None, ascii_)
+        fold = "[-]" if row[1] in rv.get("opened", ()) else "[+]"
+        tally = f"{len(marks)} files" + (f", {a} accepted" if a else "") + (f", {x} rejected" if x else "")
+        out.append(dash_line([(ptr, sel), (g, gs), (f" {fold} ", "dim"), (review_group_label(row[1]), f"bold {sel}".strip()),
+                              (f"  {tally}", "dim")], w, ascii_))
     return out
 
 
@@ -6941,6 +7254,10 @@ def review_merge_text(item: dict, chk: dict, typed: str | None = None) -> list:
     cmd = shlex.join(["git", *(chk.get("argv") or [])])
     n, target, br = chk.get("count", 0), item.get("target") or "?", item.get("branch") or "?"
     body = [[("This runs, in ", ""), (item.get("workspace") or "?", "dim"), (":", "")], [("  " + cmd, "bold")], []]
+    m = chk.get("marks") or {}
+    if m.get("reject") or m.get("unreviewed"):
+        bits = [f"{m[k]} {label}" for k, label in (("reject", "rejected"), ("unreviewed", "not reviewed")) if m.get(k)]
+        body += [[(f"  note: {' and '.join(bits)} of {m.get('files', 0)} files; the merge takes them all", "yellow bold")], []]
     if typed is None:
         return body + [[(f"  fast-forwards {target} by {n} commit{'s' if n != 1 else ''} from {br}", "")], [],
                        [("y", "bold"), (" to run it, any other key cancels", "")]]
@@ -6968,7 +7285,9 @@ def review_render(rv: dict, ctx: dict | None, size, now: float | None = None, as
     rv = {**rv, "size": (w, h)}
     view = ctx.get("view") or review_view([], [])
     detail = ctx.get("detail")
-    rects = review_rects(rv, len(view["files"]))
+    finfo = ctx.get("finfo") or {}
+    rows = review_rows(view, rv.get("opened", ()))
+    rects = review_rects(rv, len(rows))
     if rects is None:
         msg = f"make the pane bigger: at least {REVIEW_MIN_W}x{REVIEW_MIN_H} (now {w}x{h})"
         lines = [dash_line([], w) for _ in range(h)]
@@ -7007,7 +7326,7 @@ def review_render(rv: dict, ctx: dict | None, size, now: float | None = None, as
     if not item:
         content = []
     elif rv["tab"] == 0:
-        ov = review_overview(item, detail, cw - 2, now, ascii_)
+        ov = review_overview(item, detail, cw - 2, now, ascii_, ctx.get("marks"))
         otop = max(0, min(rv["otop"], max(0, len(ov) - ch)))
         content = [dash_line([(" ", "")] + seg, cw, ascii_) for seg in ov[otop:otop + ch]]
     elif rv["tab"] == 1:
@@ -7021,15 +7340,15 @@ def review_render(rv: dict, ctx: dict | None, size, now: float | None = None, as
         else:
             fx, fy, fw, fh = rects["files"]
             dx, dy, dw, dh = rects["diff"]
-            fl = review_file_lines(view, rv, fw, fh, ascii_)
+            fl = review_file_lines(view, rv, fw, fh, ascii_, finfo, rows)
             fl += [dash_line([], fw)] * (fh - len(fl))
-            dl = review_diff_lines(view, rv, dw, dh, ascii_)
+            dl = review_diff_lines(review_shown(rv, view, rows, finfo, ascii_), rv, dw, dh, ascii_)
             dl += [dash_line([], dw)] * (dh - len(dl))
             rule, bar_ = ("-", "|") if ascii_ else ("─", "│")
             if rects["side"]:
                 content = [fl[i] + [(bar_, "dim")] + dl[i] for i in range(ch)]
             else:
-                src = f" commit {rv['source'][:9]} (a: whole diff) " if rv.get("source") else \
+                src = f" commit {rv['source'][:9]} (A: whole branch) " if rv.get("source") else \
                     f" {item.get('target') or 'HEAD'}...{item['branch']} "
                 src = _clip(dash_clean(src), max(0, cw - 2))[0]
                 content = fl + [dash_line([(rule * 2 + src + rule * max(0, cw - 2 - dash_cells(src)), "dim")], cw, ascii_)] + dl
@@ -7086,7 +7405,7 @@ def review_render(rv: dict, ctx: dict | None, size, now: float | None = None, as
         keys += {"not_fetched": [("f", "fetch")], "ready": [("m", "merge")], "diverged": [("m", "merge")],
                  "merged": [("d", "delete")]}.get(st, [])
         if rv["tab"] == 2:
-            keys += [("n/N", "file"), ("]/[", "hunk"), ("/", "search"), ("w", "wrap")]
+            keys += [("n/N", "file"), ("a/x/u", "accept/reject/clear"), ("]/[", "hunk"), ("/", "search"), ("w", "wrap")]
         keys += [("o", "VS Code"), ("t", "shell"), ("r", "refresh"), ("?", "help"), ("q", "quit")]
         foot = [s for k, d in keys for s in ((f" {k}", "bold"), (f" {d}  ", "dim"))]
     return [dash_line(head, w, ascii_)] + body + [dash_line(foot, w, ascii_)]
@@ -7126,7 +7445,12 @@ class ReviewScreen(DashScreen):
             if ck not in self.cache:
                 self.cache[ck] = review_commit_view(item, rv["source"])
             view = self.cache[ck]
-        return {"detail": detail, "view": view, "commits": detail["commits"], "data": self.data}
+        fk = key + ("files",)
+        if fk not in self.cache:
+            self.cache[fk] = review_files(item)
+        rf = self.cache[fk]
+        return {"detail": detail, "view": view, "commits": detail["commits"], "data": self.data,
+                "finfo": {f["path"]: f for f in rf["files"]}, "marks": review_file_counts(rf["files"]), "fkey": fk}
 
     def read_key(self):
         key = super().read_key()
@@ -7171,7 +7495,14 @@ class ReviewScreen(DashScreen):
             if kind == "refresh":
                 next_at = 0.0
             elif kind == "merge_check":
-                rv = review_merge_prompt(rv, item, review_merge_check(item))
+                rv = review_merge_prompt(rv, item, review_merge_check(item) | {"marks": ctx.get("marks")})
+            elif kind == "mark":
+                res_ = review_mark(item, action[2], action[3])
+                if ctx.get("fkey") and not res_.get("error"):
+                    self.cache[ctx["fkey"]] = res_
+                n_ = res_.get("marked", 0)
+                rv = {**rv, "msg": res_.get("error") or rv.get("msg") or
+                      f"{n_} file{'s' if n_ != 1 else ''} {({'accept': 'accepted', 'reject': 'rejected'}).get(action[2], 'cleared')}"}
             elif kind == "merge":
                 res_ = review_merge(item, action[2])
                 rv = {**rv, "msg": res_["msg"]}
@@ -7214,7 +7545,8 @@ class ReviewScreen(DashScreen):
                              stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError as e:
             return f"could not run git difftool: {e.strerror or e}"
-        return "opening the diff in VS Code, one file at a time: close a file's tab for the next"
+        return "opening the diff in VS Code, one file at a time: close a file's tab for the next" \
+            " (the agentbox extension's Review view lets you pick files)"
 
     def open_shell(self, item: dict) -> str:
         ws, name = item.get("workspace"), item.get("profile")
@@ -7258,17 +7590,70 @@ def review_ui(collect, rex: RexStatus, profile: str | None) -> int:
         sys.stdout.flush()
 
 
-def cmd_review(cfg: Config, name: str | None, as_json: bool = False) -> int:
+def need_curses(instead: str):
+    """Exit with a usage error naming what to use instead if Python has no curses (Windows' Python ships without
+    it), rather than a traceback when the terminal UI starts."""
+    try:
+        import curses  # noqa: F401
+    except ImportError:
+        die("this terminal UI needs Python's curses module, which Python on Windows does not include; " + instead,
+            EXIT_USAGE)
+
+
+def review_pick(data: dict, tip: str | None) -> dict | None:
+    """The branch item whose tip is `tip`, else the newest one still waiting for review, else the newest."""
+    branches = [i for i in review_items(data) if i["kind"] == "branch"]
+    if tip:
+        return next((i for i in branches if i["tip"] == tip), None)
+    return next((i for i in branches if i["status"] in ("ready", "diverged")), branches[0] if branches else None)
+
+
+def cmd_review(cfg: Config, name: str | None, as_json: bool = False, files: bool = False, mark: bool = False,
+               tip: str | None = None, merge: str | None = None, delete: bool = False) -> int:
     if name:
         prof = cfg.profile(name)
         if prof.d["mode"] != "clone":
             die(f"profile '{name}' is in direct mode: the agent edits {prof.primary} itself, so there is no branch"
                 f" to review. See `agentbox audit {name}`", EXIT_USAGE)
+    if files or mark or tip or merge or delete:
+        if not name or sum(map(bool, (mark, files, merge, delete))) != 1 or (files and not as_json) \
+                or ((merge or delete) and not tip):
+            die("use `review <profile> --files --json`, `--mark`, `--merge ff|commit --tip <commit>` or"
+                " `--delete --tip <commit>`", EXIT_USAGE)
+        if tip is not None and not _commit(tip):
+            die("--tip needs a full commit id (40 hex characters)", EXIT_USAGE)
+        item = review_pick(review_collect(cfg, name), tip)
+        if item is None:
+            die(f"no review branch {'at ' + tip if tip else 'for ' + name}; `agentbox review {name} --json` lists them",
+                EXIT_USAGE)
+        if merge or delete:
+            res = review_merge(item, merge == "ff") if merge else review_delete(item)
+            emit_json(res)
+            return EXIT_OK if res["ok"] else EXIT_FAIL
+        def doc(rf: dict) -> dict:
+            chk = review_merge_check(item)
+            return review_files_public(rf) | {"status": item["status"], "target": item.get("target"),
+                                              "merge": {k: chk[k] for k in ("ok", "reason", "ff", "count")}}
+        if files:
+            emit_json(doc(review_files(item)))
+            return EXIT_OK
+        try:
+            req = json.loads(sys.stdin.read() or "null")
+        except ValueError:
+            req = None
+        if not isinstance(req, dict) or req.get("mark") not in (*REVIEW_MARKS, None) \
+                or not isinstance(req.get("paths"), list):
+            die('--mark reads {"mark": "accept"|"reject"|null, "paths": [...]} on stdin', EXIT_USAGE)
+        out = review_mark(item, req["mark"], req["paths"])
+        emit_json(doc(out) | {"marked": out.get("marked", 0)})
+        return EXIT_OK if not out.get("error") else EXIT_FAIL
     if as_json:
         emit_json(review_public(review_collect(cfg, name)))
         return EXIT_OK
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         die("review needs a terminal; `agentbox review --json` lists the items otherwise", EXIT_USAGE)
+    need_curses("review in VS Code instead (the agentbox extension's Review view: `agentbox vscode install`),"
+                " or use WSL")
     return review_ui(lambda: review_collect(cfg, name), RexStatus(rex_wanted()), name)
 
 
@@ -8368,6 +8753,16 @@ def main():
                        " (the owner's tool; agents never run it)")
     p.add_argument("profile", nargs="?")
     p.add_argument("--json", action="store_true", help="the items and their statuses, no diff")
+    p.add_argument("--tip", help="with --files or --mark: the review branch whose tip is this commit"
+                   " (default: the profile's newest branch waiting for review)")
+    p.add_argument("--files", action="store_true", help="with --json: one branch's files, groups and review marks")
+    p.add_argument("--mark", action="store_true", help='set marks from stdin: {"mark": "accept"|"reject"|null,'
+                   ' "paths": [...]}; prints --files --json after')
+    p.add_argument("--merge", choices=("ff", "commit"), help="merge the branch at --tip into the workspace's"
+                   " checked-out branch: ff (git merge --ff-only) or commit (git merge --no-ff); refused if anything"
+                   " moved or the workspace is not clean, aborted on a conflict. Prints JSON")
+    p.add_argument("--delete", action="store_true", help="with --tip: delete that review branch once it is merged"
+                   " (git branch -d, which refuses an unmerged branch). Prints JSON")
     p = sub.add_parser("doctor"); p.add_argument("profile", nargs="?"); p.add_argument("--json", action="store_true")
     p.add_argument("--start", action="store_true", help="also check inside a stopped sandbox (boots it)")
     p = sub.add_parser("provision", help="guided setup of a new profile"); p.add_argument("name")
@@ -8424,7 +8819,8 @@ def main():
     if a.cmd == "history":
         sys.exit(cmd_history(cfg, a.profile, a.json))
     if a.cmd == "review":
-        sys.exit(cmd_review(cfg, a.profile, a.json))
+        sys.exit(cmd_review(cfg, a.profile, a.json, files=a.files, mark=a.mark, tip=a.tip, merge=a.merge,
+                            delete=a.delete))
     if a.cmd == "provision":
         sys.exit(cmd_provision(cfg, a))
     prof = cfg.profile(a.profile)

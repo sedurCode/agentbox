@@ -245,5 +245,85 @@ function cleanLog(text) {
     .replace(/[\p{Cc}\p{Cf}]/gu, ch => ch === "\n" || ch === "\t" ? ch : "");
 }
 
+// ------------------------------------------------------- per-file review
+// `agentbox review <p> --files --json`: one branch's files with their group and the owner's mark. Marks are
+// notes (like a pull request's "viewed"); merging still takes the whole branch.
+const OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const MARKS = new Set(["accept", "reject"]);
+
+/** The files document, or throws. Files with a bad path, blob or mark are dropped, not trusted. */
+function parseFiles(text) {
+  const d = JSON.parse(text);
+  if (!d || typeof d !== "object" || !Array.isArray(d.files)) throw new Error("not a review files document");
+  if (d.error) throw new Error(clean(d.error, 300));
+  if (!OID_RE.test(d.tip || "") || !OID_RE.test(d.base || "") || typeof d.workspace !== "string" || !d.workspace)
+    throw new Error("the files document has no tip, base or workspace");
+  if (typeof d.profile !== "string" || !NAME_RE.test(d.profile)) throw new Error("not a profile name");
+  const oid = v => (typeof v === "string" && OID_RE.test(v) ? v : null);
+  d.files = d.files.filter(f => f && typeof f.path === "string" && f.path && !f.path.includes("\0")).map(f => ({
+    path: f.path, old: typeof f.old === "string" && f.old ? f.old : null,
+    status: /^[ACDMRTUX]$/.test(f.status) ? f.status : "M",
+    add: isInt(f.add) ? f.add : null, del: isInt(f.del) ? f.del : null, binary: f.binary === true,
+    old_blob: oid(f.old_blob), new_blob: oid(f.new_blob),
+    group: typeof f.group === "string" && f.group ? f.group : null, mark: MARKS.has(f.mark) ? f.mark : null }));
+  const m = d.merge && typeof d.merge === "object" ? d.merge : {};
+  d.merge = { ok: m.ok === true, ff: m.ff === true, count: isInt(m.count) ? m.count : 0,
+    reason: clean(m.reason || (m.ok === true ? "" : "agentbox did not say whether this branch can be merged"), 300) };
+  d.status = typeof d.status === "string" ? clean(d.status, 20) : "unknown";
+  d.target = typeof d.target === "string" ? clean(d.target, 120) : null;
+  return d;
+}
+
+function groupLabel(key) {
+  return key.startsWith("binary:") ? `binary ${key.slice(7) || "(no extension)"}` : key;
+}
+
+/** The tree's order: files reviewed on their own (diff order), then each group (first seen first). */
+function layout(files) {
+  const loose = [], groups = new Map();
+  for (const f of files) {
+    if (!f.group) { loose.push(f); continue; }
+    if (!groups.has(f.group)) groups.set(f.group, { key: f.group, label: groupLabel(f.group), files: [] });
+    groups.get(f.group).files.push(f);
+  }
+  return { loose, groups: [...groups.values()] };
+}
+
+/** Which files start selected for review: every file that is not in a group. */
+function defaultChecked(files) { return new Set(files.filter(f => !f.group).map(f => f.path)); }
+
+/** The selected files in the tree's order: what Next and Previous step through. */
+function queue(files, checked) {
+  const { loose, groups } = layout(files);
+  return [...loose, ...groups.flatMap(g => g.files)].filter(f => checked.has(f.path));
+}
+
+/** The index of the first file after `from` (wrapping, `from` itself last) without a mark, or -1. */
+function nextUnreviewed(q, from) {
+  for (let k = 1; k <= q.length; k++) {
+    const i = (from + k + q.length) % q.length;
+    if (!q[i].mark) return i;
+  }
+  return -1;
+}
+
+function markCounts(files) {
+  const c = { files: files.length, accept: 0, reject: 0, unreviewed: 0 };
+  for (const f of files) c[f.mark || "unreviewed"]++;
+  return c;
+}
+
+function markGlyph(mark) { return mark === "accept" ? "✓" : mark === "reject" ? "✗" : "·"; }
+
+/** One file's label parts for the tree: name, then description (status, counts, mark). */
+function fileLabel(f) {
+  const name = clean(f.path.split("/").pop(), 120);
+  const dir = f.path.includes("/") ? clean(f.path.slice(0, f.path.lastIndexOf("/")), 200) : "";
+  const counts = f.binary ? "binary" : `+${f.add ?? "?"} −${f.del ?? "?"}`;
+  const from = f.old ? `from ${clean(f.old, 120)} · ` : "";
+  return { name, description: `${f.status} · ${counts} · ${from}${dir}`.replace(/ · $/, "") };
+}
+
 module.exports = { NAME_RE, STATES, clean, cleanLog, stateOf, fmtDur, fmtBytes, fmtCount, describe, details, contextFlags,
-  sortRows, summary, transitions, stateMap, parseDashboard, reviewPending };
+  sortRows, summary, transitions, stateMap, parseDashboard, reviewPending,
+  OID_RE, parseFiles, groupLabel, layout, defaultChecked, queue, nextUnreviewed, markCounts, markGlyph, fileLabel };

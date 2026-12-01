@@ -2,7 +2,7 @@
   "name": "agentbox",
   "displayName": "agentbox",
   "description": "The agentbox dashboard in VS Code: every profile's sandbox, job, interactive sessions and review branches",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "sedaudio",
   "license": "SEE LICENSE IN LICENSING.md",
   "engines": { "vscode": "^1.85.0" },
@@ -21,9 +21,12 @@
       "activitybar": [{ "id": "agentbox", "title": "agentbox", "icon": "media/agentbox.svg" }]
     },
     "views": {
-      "agentbox": [{ "id": "agentbox.profiles", "name": "Profiles" }]
+      "agentbox": [{ "id": "agentbox.profiles", "name": "Profiles" }, { "id": "agentbox.reviewFiles", "name": "Review" }]
     },
-    "viewsWelcome": [{ "view": "agentbox.profiles", "contents": "Reading `agentbox dashboard --json`...\n[Settings](command:workbench.action.openSettings?%22agentbox%22)" }],
+    "viewsWelcome": [
+      { "view": "agentbox.profiles", "contents": "Reading `agentbox dashboard --json`...\n[Settings](command:workbench.action.openSettings?%22agentbox%22)" },
+      { "view": "agentbox.reviewFiles", "contents": "Review a fetched branch file by file: pick the files, step through their diffs, accept or reject each.\n[Review Files](command:agentbox.reviewFiles)" }
+    ],
     "commands": [
       { "command": "agentbox.refresh", "title": "Refresh", "category": "agentbox", "icon": "$(refresh)" },
       { "command": "agentbox.dashboardTerminal", "title": "Open the Interactive Dashboard in a Terminal", "category": "agentbox", "icon": "$(terminal)" },
@@ -33,27 +36,73 @@
       { "command": "agentbox.up", "title": "Open Agent Session (up)", "category": "agentbox", "icon": "$(play)" },
       { "command": "agentbox.stop", "title": "Stop Sandbox", "category": "agentbox", "icon": "$(debug-stop)" },
       { "command": "agentbox.review", "title": "Review Branches", "category": "agentbox", "icon": "$(git-pull-request)" },
-      { "command": "agentbox.code", "title": "Open Workspace in VS Code (Remote SSH)", "category": "agentbox", "icon": "$(remote-explorer)" }
+      { "command": "agentbox.code", "title": "Open Workspace in VS Code (Remote SSH)", "category": "agentbox", "icon": "$(remote-explorer)" },
+      { "command": "agentbox.reviewFiles", "title": "Review Files in VS Code", "category": "agentbox", "icon": "$(checklist)" },
+      { "command": "agentbox.reviewOpen", "title": "Open Diff", "category": "agentbox", "icon": "$(diff)" },
+      { "command": "agentbox.reviewPrev", "title": "Previous File to Review", "category": "agentbox", "icon": "$(arrow-left)" },
+      { "command": "agentbox.reviewNext", "title": "Next File to Review", "category": "agentbox", "icon": "$(arrow-right)" },
+      { "command": "agentbox.reviewAccept", "title": "Accept", "category": "agentbox", "icon": "$(check)" },
+      { "command": "agentbox.reviewReject", "title": "Reject", "category": "agentbox", "icon": "$(close)" },
+      { "command": "agentbox.reviewClear", "title": "Clear Mark", "category": "agentbox", "icon": "$(discard)" },
+      { "command": "agentbox.reviewRefresh", "title": "Refresh Review", "category": "agentbox", "icon": "$(refresh)" },
+      { "command": "agentbox.reviewMerge", "title": "Merge Reviewed Branch...", "category": "agentbox", "icon": "$(git-merge)" },
+      { "command": "agentbox.reviewDelete", "title": "Delete Merged Review Branch...", "category": "agentbox", "icon": "$(trash)" },
+      { "command": "agentbox.reviewClose", "title": "Close Review", "category": "agentbox", "icon": "$(close-all)" }
     ],
     "menus": {
+      "commandPalette": [
+        { "command": "agentbox.reviewOpen", "when": "false" },
+        { "command": "agentbox.reviewPrev", "when": "agentbox.reviewing" },
+        { "command": "agentbox.reviewNext", "when": "agentbox.reviewing" },
+        { "command": "agentbox.reviewAccept", "when": "agentbox.reviewing" },
+        { "command": "agentbox.reviewReject", "when": "agentbox.reviewing" },
+        { "command": "agentbox.reviewClear", "when": "agentbox.reviewing" },
+        { "command": "agentbox.reviewRefresh", "when": "agentbox.reviewing" },
+        { "command": "agentbox.reviewMerge", "when": "agentbox.reviewing" },
+        { "command": "agentbox.reviewDelete", "when": "agentbox.reviewing" },
+        { "command": "agentbox.reviewClose", "when": "agentbox.reviewing" }
+      ],
+      "editor/title": [
+        { "command": "agentbox.reviewPrev", "when": "agentbox.reviewing && resourceScheme == agentbox-git", "group": "navigation@1" },
+        { "command": "agentbox.reviewNext", "when": "agentbox.reviewing && resourceScheme == agentbox-git", "group": "navigation@2" },
+        { "command": "agentbox.reviewAccept", "when": "agentbox.reviewing && resourceScheme == agentbox-git", "group": "navigation@3" },
+        { "command": "agentbox.reviewReject", "when": "agentbox.reviewing && resourceScheme == agentbox-git", "group": "navigation@4" }
+      ],
       "view/title": [
+        { "command": "agentbox.reviewNext", "when": "view == agentbox.reviewFiles && agentbox.reviewing", "group": "navigation@1" },
+        { "command": "agentbox.reviewRefresh", "when": "view == agentbox.reviewFiles && agentbox.reviewing", "group": "navigation@2" },
+        { "command": "agentbox.reviewMerge", "when": "view == agentbox.reviewFiles && agentbox.reviewing", "group": "navigation@0" },
+        { "command": "agentbox.reviewFiles", "when": "view == agentbox.reviewFiles", "group": "navigation@3" },
+        { "command": "agentbox.reviewClose", "when": "view == agentbox.reviewFiles && agentbox.reviewing", "group": "navigation@4" },
         { "command": "agentbox.refresh", "when": "view == agentbox.profiles", "group": "navigation@1" },
         { "command": "agentbox.dashboardTerminal", "when": "view == agentbox.profiles", "group": "navigation@2" }
       ],
       "view/item/context": [
         { "command": "agentbox.progress", "when": "view == agentbox.profiles && viewItem =~ / job-running /", "group": "inline@1" },
-        { "command": "agentbox.review", "when": "view == agentbox.profiles && viewItem =~ / review-pending /", "group": "inline@2" },
+        { "command": "agentbox.reviewFiles", "when": "view == agentbox.profiles && viewItem =~ / review-pending /", "group": "inline@2" },
+        { "command": "agentbox.reviewAccept", "when": "view == agentbox.reviewFiles && viewItem =~ /^review-(file|group)$/", "group": "inline@1" },
+        { "command": "agentbox.reviewReject", "when": "view == agentbox.reviewFiles && viewItem =~ /^review-(file|group)$/", "group": "inline@2" },
+        { "command": "agentbox.reviewAccept", "when": "view == agentbox.reviewFiles && viewItem =~ /^review-(file|group)$/", "group": "1_mark@1" },
+        { "command": "agentbox.reviewReject", "when": "view == agentbox.reviewFiles && viewItem =~ /^review-(file|group)$/", "group": "1_mark@2" },
+        { "command": "agentbox.reviewClear", "when": "view == agentbox.reviewFiles && viewItem =~ /^review-(file|group)$/", "group": "1_mark@3" },
         { "command": "agentbox.up", "when": "view == agentbox.profiles && viewItem =~ / enabled / && viewItem =~ / profile /", "group": "inline@3" },
 
         { "command": "agentbox.progress", "when": "view == agentbox.profiles && viewItem =~ / has-job /", "group": "1_job@1" },
         { "command": "agentbox.logs", "when": "view == agentbox.profiles && viewItem =~ / has-job /", "group": "1_job@2" },
         { "command": "agentbox.fetch", "when": "view == agentbox.profiles && viewItem =~ / clone / && viewItem =~ / running /", "group": "1_job@3" },
-        { "command": "agentbox.review", "when": "view == agentbox.profiles && viewItem =~ / clone /", "group": "1_job@4" },
+        { "command": "agentbox.reviewFiles", "when": "view == agentbox.profiles && viewItem =~ / clone /", "group": "1_job@4" },
+        { "command": "agentbox.review", "when": "view == agentbox.profiles && viewItem =~ / clone /", "group": "1_job@5" },
         { "command": "agentbox.up", "when": "view == agentbox.profiles && viewItem =~ / enabled /", "group": "2_open@1" },
         { "command": "agentbox.code", "when": "view == agentbox.profiles && viewItem =~ / enabled /", "group": "2_open@2" },
         { "command": "agentbox.stop", "when": "view == agentbox.profiles && viewItem =~ / running /", "group": "9_stop@1" }
       ]
     },
+    "keybindings": [
+      { "command": "agentbox.reviewNext", "key": "alt+]", "when": "agentbox.reviewing && resourceScheme == agentbox-git" },
+      { "command": "agentbox.reviewPrev", "key": "alt+[", "when": "agentbox.reviewing && resourceScheme == agentbox-git" },
+      { "command": "agentbox.reviewAccept", "key": "alt+a", "when": "agentbox.reviewing && resourceScheme == agentbox-git" },
+      { "command": "agentbox.reviewReject", "key": "alt+x", "when": "agentbox.reviewing && resourceScheme == agentbox-git" }
+    ],
     "configuration": {
       "title": "agentbox",
       "properties": {

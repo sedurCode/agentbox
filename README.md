@@ -27,7 +27,8 @@ the VM. agentbox adds the parts you asked for on top:
 - **Clone mode and `fetch`**: the agent works on its own clone, and `agentbox fetch` brings the branch its
   last job ended on to a review branch on the host. It never merges.
 - **`review`**: a pull-request page in the terminal for those branches (summary, commits, files, diff), where
-  you fetch, fast-forward merge and clean up. It is your tool: agents never run it.
+  you fetch, mark files accepted or rejected (binary files and lockfiles grouped), merge and clean up; the
+  VS Code extension's Review view does the same in VS Code's diff editor. It is your tool: agents never run it.
 - **Skill sets**: read-only git repos of agent skills, pinned to a commit you reviewed and linked into the VM.
 - **A skill for agents on the host**: `agentbox skill setup` teaches Claude Code, Codex, OpenCode and Pi on
   your machine to drive agentbox, under your ground rules (see *Agents on the host*).
@@ -784,6 +785,11 @@ in [`share/vscode/README.md`](share/vscode/README.md):
   (asks first), review, open an agent session (`up`), stop (asks first; the profile name must be typed if a
   job runs there), and "Open Workspace in VS Code" (`agentbox code`). Like the dashboard, never `--force`,
   `--start`, `down`, `fresh`, `run` or `resume`.
+- **Review view**: a fetched branch file by file in VS Code's own diff editor. Checkboxes choose which files
+  Next and Previous step through (binary files and lockfiles are grouped and left out until you check their
+  group), and the diff editor's title bar has previous, next, accept and reject (Alt+[ Alt+] Alt+A Alt+X).
+  The marks are the ones `agentbox review` shows. Merge (asks first, as `m` does) and delete a merged branch
+  from the view.
 - **Status bar** summary and **notifications** when a job finishes, fails, stalls or is lost.
 
 It reads `agentbox dashboard --json` every 5 s while the view is visible and every 30 s while it is hidden
@@ -1159,6 +1165,12 @@ agentbox review h750        # full screen; needs a terminal and a clone-mode pro
 agentbox review             # every clone-mode profile's items together
 agentbox review --json      # the items and their statuses (no diff): what the Rex action reads
 agentbox history h750       # the jobs behind them, newest first (--json)
+
+# without the full-screen UI (what the VS Code extension runs); --tip picks a branch by its tip commit
+agentbox review h750 --files --json [--tip C]          # one branch's files, groups, marks and merge check
+echo '{"mark": "accept", "paths": ["src/a.c"]}' | agentbox review h750 --mark [--tip C]   # or "reject", null
+agentbox review h750 --merge ff --tip C                # or --merge commit; the same checks as `m`
+agentbox review h750 --delete --tip C                  # a merged branch only, as `d`
 ```
 
 `review` is the owner's merge tool, a pull-request page in the terminal (Python's `curses`, like
@@ -1176,12 +1188,28 @@ first: profile and branch, the brief's title, when, and a status:
 The **target** is the branch checked out in the profile's primary workspace (in the header). On the right,
 three tabs (Tab, or 1 2 3): **Overview** (the brief's title, job id, start, duration, exit, cost, turns, tool
 calls, denials, branch and tip, "N commits, M files changed, +a −d", and the agent's final summary under
-"the agent's own summary, not verified"), **Commits** (hash, subject, date; Enter shows that commit's diff,
-`a` goes back) and **Files and diff**: a file list with +/− counts (at the left on wide panes) and the
-merge-base diff `target...branch`, as a pull request shows it. ↑ ↓ PgUp PgDn and the wheel scroll it, `n`/`N`
-jump between files, `]`/`[` between hunks, `/` searches, `w` wraps long lines (otherwise they are cut, with
-`…`). Additions are green, deletions red, hunk headers cyan, file headers bold, in the terminal's own colours.
-← → (or a click) move between the list and the tab; `?` lists every key.
+"the agent's own summary, not verified", and how many files you have accepted, rejected or not reviewed),
+**Commits** (hash, subject, date; Enter shows that commit's diff, `A` goes back) and **Files and diff**: a
+file list with +/− counts and your mark (at the left on wide panes) and the merge-base diff
+`target...branch`, as a pull request shows it, one file at a time. `n`/`N` (or a click) select the next or
+previous file, ↑ ↓ PgUp PgDn and the wheel scroll its diff, `]`/`[` jump between its hunks, `/` searches every
+file's diff and jumps to the match, `w` wraps long lines (otherwise they are cut, with `…`). Additions are
+green, deletions red, hunk headers cyan, file headers bold, in the terminal's own colours. ← → (or a click)
+move between the list and the tab; `?` lists every key.
+
+**Groups.** Binary files (one group per extension: `binary .wav`, `binary .png`, ...) and lockfiles
+(`package-lock.json`, `yarn.lock`, `Cargo.lock`, `uv.lock`, ...) are listed after the other files, each group
+as one row, e.g. `[+] binary .wav  214 files, 200 accepted`. Selected, a group shows its files and their marks;
+Enter (or a second click) lists them one by one.
+
+**Marks.** `a` accepts, `x` rejects and `u` clears the selected file, or every file of the selected group, then
+moves on to the next file without a mark. ✓ ✗ · in the list (`*` `x` `.` in ASCII). Marks are your notes,
+like a pull request's "viewed": they never change a branch, and `m` still merges the whole branch, but its
+question says how many files are rejected or not reviewed. To get a rejected file fixed, brief the agent again
+on the same branch, fetch, and review again. agentbox keeps the marks in
+`$state_dir/<sandbox>/review-marks-<profile>.json` (owner-only), each with the file's blob id: a file the agent
+changes after you marked it is unreviewed again; the others keep their marks. The VS Code extension shares
+them.
 
 - **`m` merge** (ready or diverged) shows the exact command and the commit count, and checks the workspace
   first. It refuses, saying why, if tracked files have staged or unstaged changes (untracked files are fine:
@@ -1193,11 +1221,15 @@ jump between files, `]`/`[` between hunks, `/` searches, `w` wraps long lines (o
 - **`d` delete** (merged only): `git branch -d -- <branch>` after `y`; lower-case `-d`, so git itself
   refuses a branch that isn't merged.
 - **`o`** opens the diff in VS Code, one file at a time (`git difftool` with `code --wait --diff`, on
-  temporary copies outside the repo), if `code` is on `PATH`; otherwise it says so.
+  temporary copies outside the repo), if `code` is on `PATH`; otherwise it says so. The extension's **Review**
+  view (below) is the better way: you choose the files and mark them as you go.
 - **`t`** opens a shell in the workspace, so you can run your install or tests after a merge: a new Rex tab
   (`rex run --cwd <workspace> --label "<p> shell"`, your login shell) inside Rex, else `$SHELL` in this
   terminal until you exit it. `review` itself never runs a project script, install or test.
 - `r` refreshes, `q` quits and gives the terminal back (and its title).
+
+**Windows.** Python on Windows has no `curses`, so `agentbox review` (like `dashboard -i`) says so and exits.
+Review and merge in VS Code instead (the extension's Review view, below), or run agentbox under WSL.
 
 It never rebases, resets, forces, pushes or checks out. git runs with argv lists, `--no-pager`,
 `-c core.quotePath=true -c diff.noprefix=false`, and `--no-color --no-ext-diff --no-textconv` for anything it
