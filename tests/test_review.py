@@ -1,5 +1,6 @@
 """`agentbox review`: items and statuses on real temporary repos, the git parsers, the renderer, the key handler,
 the merge / delete actions and their refusals, and a pty end-to-end run."""
+import io
 import json
 import os
 import random
@@ -193,6 +194,24 @@ class ItemTests(GitCase):
         self.assertEqual(code, 2)
         self.assertIn("needs a terminal", err)
 
+    def test_no_curses_points_to_vscode(self):
+        import builtins
+        real = builtins.__import__
+
+        def no_curses(name, *a, **kw):
+            if name == "curses":
+                raise ImportError("No module named '_curses'")
+            return real(name, *a, **kw)
+        tty = mock.Mock(isatty=lambda: True)
+        err = io.StringIO()
+        with mock.patch.object(builtins, "__import__", no_curses), mock.patch.object(sys, "stdin", tty), \
+                mock.patch.object(sys, "stdout", tty), mock.patch.object(sys, "stderr", err), \
+                mock.patch.object(ab, "review_ui", side_effect=AssertionError("started the UI")):
+            with self.assertRaises(SystemExit) as cm:
+                ab.cmd_review(ab.Config(), "p")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("Review view", err.getvalue())
+
     def test_not_a_repo(self):
         # git makes objects read-only, which Windows refuses to delete: clear the flag and retry
         shutil.rmtree(self.ws / ".git", onerror=lambda fn, path, _: (os.chmod(path, 0o700), fn(path)))
@@ -333,6 +352,150 @@ class MergeTests(GitCase):
         self.assertEqual(self.merges(), [["branch", "-d", "--", "review/p-done"]])
         self.assertEqual(self.git(self.ws, "branch", "--list", "review/p-done"), "")
         self.assertEqual(ab.review_delete_argv("-D"), None)
+
+
+class FileReviewTests(GitCase):
+    """review --files / --mark: the file list, groups, and marks that follow the file's blob."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(f'[profiles.p]\nworkspace = "{self.ws}"\nmode = "clone"\n')
+        self.prof = ab.Config().profile("p")
+        self.write("old.txt", "keep\n")
+        self.write("gone.txt", "bye\n")
+        self.commit("more base")
+        self.git(self.ws, "checkout", "-q", "-b", "review/p-feat")
+        self.write("a.txt", "one\nTWO\nthree\n")
+        for n in range(3):
+            self.write(f"audio/take{n}.WAV", b"RIFF\0\0" + bytes([n]) * 64)
+        self.write("img/logo.png", b"\x89PNG\0" + b"x" * 32)
+        self.write("web/package-lock.json", "{}\n")
+        self.git(self.ws, "mv", "old.txt", "new.txt")
+        self.git(self.ws, "rm", "-q", "gone.txt")
+        self.tip = self.commit("feat")
+        self.git(self.ws, "checkout", "-q", "main")
+
+    def item(self):
+        return ab.review_pick(ab.review_collect(ab.Config(), "p"), None)
+
+    def test_files_and_groups(self):
+        rf = ab.review_files_public(ab.review_files(self.item()))
+        self.assertIsNone(rf["error"])
+        self.assertEqual(rf["tip"], self.tip)
+        self.assertEqual(rf["base"], self.git(self.ws, "rev-parse", "main"))
+        by = {f["path"]: f for f in rf["files"]}
+        self.assertEqual(by["a.txt"]["status"], "M")
+        self.assertEqual((by["a.txt"]["add"], by["a.txt"]["del"], by["a.txt"]["group"]), (1, 1, None))
+        self.assertEqual((by["new.txt"]["status"], by["new.txt"]["old"]), ("R", "old.txt"))
+        self.assertEqual(by["gone.txt"]["status"], "D")
+        self.assertIsNone(by["gone.txt"]["new_blob"])
+        # full ids (git abbreviates --raw otherwise): VS Code reads the blobs by them
+        self.assertEqual(by["a.txt"]["new_blob"], self.git(self.ws, "rev-parse", f"{self.tip}:a.txt"))
+        self.assertEqual(by["a.txt"]["old_blob"], self.git(self.ws, "rev-parse", "main:a.txt"))
+        self.assertEqual(by["audio/take0.WAV"]["group"], "binary:.wav")
+        self.assertTrue(by["audio/take0.WAV"]["binary"])
+        self.assertEqual(by["img/logo.png"]["group"], "binary:.png")
+        self.assertEqual(by["web/package-lock.json"]["group"], "lockfiles")
+        self.assertEqual([(g["key"], g["count"]) for g in rf["groups"]],
+                         [("binary:.wav", 3), ("binary:.png", 1), ("lockfiles", 1)])
+        self.assertEqual(rf["counts"], {"files": 8, "accept": 0, "reject": 0, "unreviewed": 8})
+        self.assertEqual(self.merges(), [])
+
+    def test_marks_follow_the_blob(self):
+        out = ab.review_mark(self.item(), "accept", ["a.txt", "audio/take0.WAV", "audio/take1.WAV", "nope.txt"])
+        self.assertEqual(out["marked"], 3)
+        ab.review_mark(self.item(), "reject", ["gone.txt"])
+        by = {f["path"]: f["mark"] for f in ab.review_files(self.item())["files"]}
+        self.assertEqual((by["a.txt"], by["audio/take1.WAV"], by["gone.txt"], by["new.txt"]),
+                         ("accept", "accept", "reject", None))
+        # the agent changes a.txt again and it's re-fetched: a.txt is unreviewed, the others keep their marks
+        self.git(self.ws, "checkout", "-q", "review/p-feat")
+        self.write("a.txt", "one\nTWO\nTHREE\n")
+        self.commit("more")
+        self.git(self.ws, "checkout", "-q", "main")
+        by = {f["path"]: f["mark"] for f in ab.review_files(self.item())["files"]}
+        self.assertEqual((by["a.txt"], by["audio/take1.WAV"]), (None, "accept"))
+        ab.review_mark(self.item(), None, ["audio/take1.WAV"])
+        self.assertIsNone({f["path"]: f["mark"] for f in ab.review_files(self.item())["files"]}["audio/take1.WAV"])
+        with self.assertRaises(ValueError):
+            ab.review_mark(self.item(), "maybe", ["a.txt"])
+        path = ab.review_marks_path(self.item())
+        for junk in ('{"review/p-feat": []}', '{"review/p-feat": {"a.txt": "accept"}}', "[1]", "{"):
+            path.write_text(junk)
+            self.assertTrue(all(f["mark"] is None for f in ab.review_files(self.item())["files"]), junk)
+            self.assertEqual(ab.review_mark(self.item(), "accept", ["a.txt"])["marked"], 1, junk)
+        self.assertEqual(self.merges(), [])
+
+    def test_no_target_commit_shows_the_whole_branch(self):
+        it = {**self.item(), "head": None}
+        detail = ab.review_detail(it)
+        files = {f["path"] for f in detail["view"]["files"]}
+        self.assertEqual(files, {f["path"] for f in ab.review_files(it)["files"]})
+        self.assertNotIn("gone.txt", files)             # the tip commit deleted it; the whole tree never had it
+
+    def test_screen_loads_marks_for_the_keys(self):
+        scr = ab.ReviewScreen.__new__(ab.ReviewScreen)          # no curses: only loaded() is used
+        scr.cache, scr.data = {}, {}
+        rv = {**ab.review_set_items(ab.review_new_ui((120, 40)), [self.item()]), "tab": 2, "focus": "pane"}
+        ctx = scr.loaded(rv)
+        self.assertEqual(ctx["marks"]["unreviewed"], 8)
+        rows = ab.review_rows(ctx["view"])
+        self.assertEqual([r[1] for r in rows if r[0] == "group"], ["binary:.wav", "binary:.png", "lockfiles"])
+        rv, act = ab.review_key(rv, "a", ctx)
+        self.assertEqual(act[0], "mark")
+        ab.review_mark(act[1], act[2], act[3])
+        scr.cache.clear()
+        self.assertEqual(scr.loaded(rv)["marks"]["accept"], 1)
+
+    def test_cli(self):
+        code, out, err = self.run_main("review", "p", "--files", "--json", "--tip", self.tip)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["counts"]["files"], 8)
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"mark": "reject", "paths": ["a.txt"]}))):
+            code, out, err = self.run_main("review", "p", "--mark")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((json.loads(out)["marked"], json.loads(out)["counts"]["reject"]), (1, 1))
+        self.assertEqual((json.loads(out)["merge"]["ok"], json.loads(out)["status"]), (True, "ready"))
+        for bad in ('{"mark": "x", "paths": []}', "[]", "nope"):
+            with mock.patch.object(sys, "stdin", io.StringIO(bad)):
+                self.assertEqual(self.run_main("review", "p", "--mark")[0], 2, bad)
+        self.assertEqual(self.run_main("review", "p", "--files", "--json", "--tip", "abc")[0], 2)
+        self.assertEqual(self.run_main("review", "p", "--files", "--json", "--tip", "f" * 40)[0], 2)
+        self.assertEqual(self.run_main("review", "p", "--files")[0], 2)          # needs --json
+        self.assertEqual(self.run_main("review", "--files", "--json")[0], 2)     # needs a profile
+
+    def test_merge_from_the_cli(self):
+        code, out, err = self.run_main("review", "p", "--files", "--json")
+        doc = json.loads(out)
+        self.assertEqual(doc["merge"], {"ok": True, "reason": "", "ff": True, "count": 1})
+        self.assertEqual((doc["status"], doc["target"]), ("ready", "main"))
+        self.assertEqual(self.run_main("review", "p", "--merge", "ff")[0], 2)             # needs --tip
+        self.assertEqual(self.run_main("review", "p", "--merge", "ff", "--files", "--json", "--tip", self.tip)[0], 2)
+        self.assertEqual(self.run_main("review", "p", "--merge", "rebase", "--tip", self.tip)[0], 2)
+        code, out, err = self.run_main("review", "p", "--delete", "--tip", self.tip)        # not merged yet
+        self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+        self.write("a.txt", "dirty\n")                                                    # refused: not clean
+        code, out, err = self.run_main("review", "p", "--merge", "ff", "--tip", self.tip)
+        self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+        self.assertIn("uncommitted changes", json.loads(out)["msg"])
+        self.git(self.ws, "checkout", "--", "a.txt")
+        code, out, err = self.run_main("review", "p", "--merge", "commit", "--tip", self.tip)   # it's a fast-forward
+        self.assertEqual(code, 1)
+        self.assertEqual(self.git(self.ws, "rev-parse", "main"), self.base_main())
+        code, out, err = self.run_main("review", "p", "--merge", "ff", "--tip", self.tip)
+        self.assertEqual((code, json.loads(out)["ok"]), (0, True), out)
+        self.assertEqual(self.git(self.ws, "rev-parse", "main"), self.tip)
+        self.assertEqual(self.merges(), [["merge", "--ff-only", "--", "review/p-feat"]])
+        doc = json.loads(self.run_main("review", "p", "--files", "--json", "--tip", self.tip)[1])
+        self.assertEqual((doc["status"], doc["merge"]["ok"]), ("merged", False))
+        self.assertEqual(self.run_main("review", "p", "--delete")[0], 2)                   # needs --tip
+        code, out, err = self.run_main("review", "p", "--delete", "--tip", self.tip)
+        self.assertEqual((code, json.loads(out)["ok"]), (0, True), out)
+        self.assertEqual(self.git(self.ws, "branch", "--list", "review/p-feat"), "")
+        self.assertEqual(self.merges()[-1], ["branch", "-d", "--", "review/p-feat"])
+
+    def base_main(self):
+        return self.git(self.ws, "rev-parse", "review/p-feat~1")
 
 
 class ParserTests(GitCase):
@@ -476,29 +639,41 @@ class KeyTests(unittest.TestCase):
     def test_enter_on_a_commit_shows_its_diff(self):
         rv, _ = self.keys(self.ui(), "2", "j", "enter")
         self.assertEqual((rv["tab"], rv["source"]), (2, "b" * 40))
-        rv, _ = self.keys(rv, "a")
+        rv, acts = self.keys(rv, "a")                                       # no marks on a commit's diff
+        self.assertEqual(acts, [])
+        self.assertIn("whole branch", rv["msg"])
+        rv, _ = self.keys(rv, "A")
         self.assertIsNone(rv["source"])
         rv, _ = self.keys(rv, "2", "left", "j")                             # a new item: the whole diff again
         self.assertEqual((rv["source"], rv["csel"]), (None, 0))
 
+    def shown(self, rv):
+        v = self.ctx()["view"]
+        return ab.review_shown(rv, v, ab.review_rows(v, rv["opened"]), {})
+
     def test_diff_scrolling_files_hunks_and_search(self):
         v = self.ctx()["view"]
         rv, _ = self.keys(self.ui(), "3", "down", "down")
-        self.assertEqual(rv["dtop"], 2)
+        self.assertEqual((rv["frow"], rv["dtop"]), (0, 2))
+        self.assertEqual(self.shown(rv)["lines"][0][1], "diff --git a/f0.py b/f0.py")    # one file at a time
         rv, _ = self.keys(rv, "n")
-        self.assertEqual(rv["dtop"], v["starts"][1])
+        self.assertEqual((rv["frow"], rv["dtop"]), (1, 0))
+        self.assertEqual(self.shown(rv)["lines"][0][1], "diff --git a/f1.py b/f1.py")
         rv, _ = self.keys(rv, "n", "N")
-        self.assertEqual(rv["dtop"], v["starts"][1])
-        rv, _ = self.keys(rv, "]")
-        self.assertEqual(rv["dtop"], v["hunks"][2])
+        self.assertEqual(rv["frow"], 1)
+        rv, _ = self.keys(rv, "n", "n")
+        self.assertEqual((rv["frow"], rv["msg"]), (2, "no more files"))
+        rv, _ = self.keys(rv, "N", "]")
+        self.assertEqual(rv["dtop"], 1)                                     # the first hunk of f1
         rv, _ = self.keys(rv, "]", "[")
-        self.assertEqual(rv["dtop"], v["hunks"][2])
-        rv, _ = self.keys(rv, "pgdn")
-        self.assertGreater(rv["dtop"], v["hunks"][2])
+        self.assertEqual(rv["dtop"], 1)
+        rv, _ = self.keys(rv, "]", "]")
+        self.assertIn("no more hunks", rv["msg"])
         rv, _ = self.keys(rv, "home", "/", "o", "f", " ", "f", "2", "enter")
-        self.assertEqual(v["lines"][rv["dtop"]][1], "+line 0 of f2")
+        self.assertEqual(rv["frow"], 2)
+        self.assertEqual(self.shown(rv)["lines"][rv["dtop"]][1], "+line 0 of f2")
         rv, _ = self.keys(rv, "/", "enter")                                 # repeat
-        self.assertEqual(v["lines"][rv["dtop"]][1], "+line 1 of f2")
+        self.assertEqual(self.shown(rv)["lines"][rv["dtop"]][1], "+line 1 of f2")
         rv, _ = self.keys(rv, "/", "z", "z", "z", "enter")
         self.assertIn("not found", rv["msg"])
         rv, _ = self.keys(rv, "/", "x", "esc")
@@ -506,7 +681,71 @@ class KeyTests(unittest.TestCase):
         rv, _ = self.keys(rv, "w")
         self.assertTrue(rv["wrap"])
         rv, _ = self.keys(rv, "end")
-        self.assertLessEqual(rv["dtop"], len(v["lines"]) - 1)
+        self.assertLessEqual(rv["dtop"], len(self.shown(rv)["lines"]) - 1)
+        del v
+
+    def test_wrapped_lines_scroll_to_the_end(self):
+        long = ab.review_view([{"path": "x", "old": None, "add": 12, "del": 0, "binary": False}],
+                              [{"lines": [("add", "+" + "y" * 300)] * 12, "binary": False, "more": 0}])
+        ctx = {"view": long, "commits": COMMITS, "detail": {"commits": COMMITS, "view": long}}
+        rv = {**self.ui(), "tab": 2, "focus": "pane"}
+        rv, _ = ab.review_key(rv, "end", ctx)
+        self.assertLess(rv["dtop"], 12 - 1)                     # unwrapped: the last page
+        rv, _ = ab.review_key({**rv, "wrap": True}, "end", ctx)
+        self.assertEqual(rv["dtop"], 11)                        # wrapped: down to the last line
+
+    def test_groups_and_marks(self):
+        files = [{"path": "a.py", "old": None, "add": 1, "del": 0, "binary": False}] + \
+            [{"path": f"s/{i}.wav", "old": None, "add": None, "del": None, "binary": True} for i in range(3)] + \
+            [{"path": "b.py", "old": None, "add": 1, "del": 0, "binary": False},
+             {"path": "yarn.lock", "old": None, "add": 9, "del": 9, "binary": False}]
+        patch = [{"lines": [("file", f"diff --git a/{f['path']} b/{f['path']}"), ("hunk", "@@ -1 +1 @@"), ("add", "+x")],
+                  "binary": f["binary"], "more": 0} for f in files]
+        v = ab.review_view(files, patch)
+        rows = ab.review_rows(v)
+        self.assertEqual(rows, [("file", 0, None), ("file", 4, None), ("group", "binary:.wav", [1, 2, 3]),
+                                ("group", "lockfiles", [5])])
+        self.assertEqual(len(ab.review_rows(v, ("binary:.wav",))), 7)
+        finfo = {f["path"]: {"mark": None, "status": "A"} for f in files}
+        ctx = {"view": v, "commits": COMMITS, "detail": {"commits": COMMITS, "view": v}, "finfo": finfo}
+        rv = {**self.ui(), "tab": 2, "focus": "pane"}
+        rv, act = ab.review_key(rv, "a", ctx)
+        self.assertEqual(act[2:], ("accept", ["a.py"]))
+        self.assertEqual(rv["frow"], 1)                                     # on to the next unreviewed
+        finfo["a.py"]["mark"] = "accept"
+        rv, act = ab.review_key(rv, "n", ctx)
+        out = ab.review_shown(rv, v, rows, finfo)["lines"]
+        self.assertIn("binary .wav: 3 files, 0 accepted", out[0][1])
+        self.assertEqual(len(out), 6)
+        rv, act = ab.review_key(rv, "x", ctx)                               # the whole group
+        self.assertEqual(act[2:], ("reject", ["s/0.wav", "s/1.wav", "s/2.wav"]))
+        rv, _ = ab.review_key({**rv, "frow": 2}, "enter", ctx)
+        self.assertEqual(rv["opened"], ("binary:.wav",))
+        rv, _ = ab.review_key(rv, "enter", ctx)
+        self.assertEqual(rv["opened"], ())
+        rv, act = ab.review_key(rv, "u", ctx)
+        self.assertEqual(act[2], None)
+        for f in finfo.values():
+            f["mark"] = "accept"
+        rv, act = ab.review_key({**rv, "frow": 0}, "a", ctx)
+        self.assertEqual((rv["frow"], rv["msg"]), (0, "every file has a mark now"))
+        rv, act = ab.review_key({**rv, "tab": 0}, "a", ctx)
+        self.assertIsNone(act)
+        lines = ab.review_file_lines(v, {**rv, "opened": ("binary:.wav",)}, 60, 10, False, finfo)
+        text = ["".join(t for t, _ in ln) for ln in lines]
+        self.assertTrue(text[0].startswith("▸✓"), text[0])
+        self.assertIn("binary .wav  3 files, 3 accepted", text[2])
+        self.assertIn("  s/0.wav", text[3])
+
+    def test_marks_warn_before_merge_and_show_in_the_overview(self):
+        chk = {"ok": True, "ff": True, "count": 2, "argv": ["merge", "--ff-only", "--", "review/p-ready"],
+               "marks": {"files": 5, "accept": 2, "reject": 1, "unreviewed": 2}}
+        rv = ab.review_merge_prompt(self.ui(), item("ready"), chk)
+        text = "".join(t for ln in ab.review_render(rv, self.ctx(), (120, 40)) for t, _ in ln)
+        self.assertIn("1 rejected and 2 not reviewed of 5 files", text)
+        ctx = {**self.ctx(), "marks": chk["marks"]}
+        text = "".join(t for ln in ab.review_render(self.ui(), ctx, (120, 40)) for t, _ in ln)
+        self.assertIn("2 accepted · 1 rejected · 2 unreviewed", text)
 
     def test_fetch_needs_y_and_a_running_sandbox(self):
         rv, acts = self.keys(self.ui(), "j", "f", "n")
@@ -590,7 +829,7 @@ class KeyTests(unittest.TestCase):
 
     def test_no_key_sequence_merges_or_deletes_without_the_confirm(self):
         rng = random.Random(7)
-        keys = list("jkmdfyntoqrwaN[]/123?hl") + ["merge", "enter", "esc", "tab", "btab", "up", "down", "pgdn",
+        keys = list("jkmdfyntoqrwaxuAN[]/123?hl") + ["merge", "enter", "esc", "tab", "btab", "up", "down", "pgdn",
                                                      "backspace", ("click", 5, 3), ("wheel", 1, 60, 10), "resize"]
         for _ in range(300):
             rv, prev_modes = self.ui(), []
@@ -612,7 +851,7 @@ class KeyTests(unittest.TestCase):
                     elif a and a[0] == "fetch":
                         self.assertEqual((a[1]["status"], mode, kk), ("not_fetched", "fetch", "y"))
                     elif a:
-                        self.assertIn(a[0], ("quit", "refresh", "redraw", "code", "shell"))
+                        self.assertIn(a[0], ("quit", "refresh", "redraw", "code", "shell", "mark"))
 
     def test_mouse(self):
         rv = self.ui()
@@ -627,7 +866,7 @@ class KeyTests(unittest.TestCase):
         lay = ab.review_rects(rv, 3)
         fx, fy, fw, fh = lay["files"]
         rv, _ = ab.review_key(rv, ("click", fx + 2, fy + 1), self.ctx())
-        self.assertEqual(rv["dtop"], self.ctx()["view"]["starts"][1])
+        self.assertEqual((rv["frow"], rv["dtop"]), (1, 0))
         dx, dy, dw, dh = lay["diff"]
         rv2, _ = ab.review_key(rv, ("wheel", 1, dx + 2, dy + 2), self.ctx())
         self.assertEqual(rv2["dtop"], rv["dtop"] + 3)

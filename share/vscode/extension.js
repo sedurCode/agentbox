@@ -4,7 +4,8 @@
 //
 // agentbox in VS Code: the interactive dashboard as a tree view, a status bar summary and notifications.
 // It reads `agentbox dashboard --json` and runs only progress --watch, logs, fetch, up, stop, review and code,
-// each with only a profile name that matches agentbox's NAME_RE. Never --force, --start, down, fresh, run
+// each with only a profile name that matches agentbox's NAME_RE (review.js adds review's --files / --mark with a
+// hex --tip, and read-only `git cat-file` for the diff editor). Never --force, --start, down, fresh, run
 // or resume. Processes are started without a shell, so nothing is parsed by one.
 "use strict";
 
@@ -14,6 +15,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const M = require("./model");
+const { registerReview } = require("./review");
 
 const LOG_SCHEME = "agentbox-log";
 
@@ -32,14 +34,18 @@ function agentboxPath() {
 
 /** Run agentbox and collect stdout. A .cmd needs cmd.exe on Windows, and with `shell` node joins the command
  * line with spaces and quotes nothing, so the path is quoted here (C:\Users\John Smith\...); the arguments are
- * fixed words and a NAME_RE-checked profile name, so nothing in them is special to cmd.exe. */
-function runAgentbox(args, timeoutMs) {
+ * fixed words, a NAME_RE-checked profile name and hex commit ids, so nothing in them is special to cmd.exe.
+ * Anything else (file paths, which the agent wrote) goes in on stdin as JSON, never on the command line. */
+function runAgentbox(args, timeoutMs, input) {
   const exe = agentboxPath();
   const shell = process.platform === "win32" && /\.(cmd|bat)$/i.test(exe);
   return new Promise((resolve, reject) => {
-    cp.execFile(shell ? `"${exe}"` : exe, args, { timeout: timeoutMs, maxBuffer: 64 << 20, shell, windowsHide: true,
-      env: { ...process.env, AGENTBOX_NO_OSC: "1", NO_COLOR: "1" } },
-    (err, stdout, stderr) => err ? reject(Object.assign(err, { stderr: String(stderr || "") })) : resolve(String(stdout)));
+    const child = cp.execFile(shell ? `"${exe}"` : exe, args, { timeout: timeoutMs, maxBuffer: 64 << 20, shell,
+      windowsHide: true, env: { ...process.env, AGENTBOX_NO_OSC: "1", NO_COLOR: "1" } },
+    (err, stdout, stderr) => err ? reject(Object.assign(err, { stderr: String(stderr || ""), stdout: String(stdout || "") }))
+      : resolve(String(stdout)));
+    child.stdin.on("error", () => {});          // agentbox exited before reading: the callback reports it
+    child.stdin.end(input === undefined ? "" : input);
   });
 }
 
@@ -228,7 +234,11 @@ function register(ctx, provider, poller, logs) {
   const cmd = (id, fn) => ctx.subscriptions.push(vscode.commands.registerCommand(id, fn));
 
   cmd("agentbox.refresh", () => poller.refresh());
-  cmd("agentbox.dashboardTerminal", () => inTerminal("agentbox dashboard", ["dashboard", "--interactive"], "dashboard"));
+  // Python on Windows has no curses, so agentbox's terminal UIs (dashboard --interactive, review) cannot run there:
+  // the dashboard falls back to --watch, review to the Review view (review.js).
+  const win = process.platform === "win32";
+  cmd("agentbox.dashboardTerminal", () => inTerminal("agentbox dashboard",
+    win ? ["dashboard", "--watch"] : ["dashboard", "--interactive"], "dashboard"));
 
   cmd("agentbox.progress", needs("watch", hasJob, name =>
     inTerminal(`progress: ${name}`, ["progress", name, "--watch"], `progress ${name}`)));
@@ -277,8 +287,9 @@ function register(ctx, provider, poller, logs) {
     await asTask(`stop ${name}`, ["stop", name]);
   }));
 
-  cmd("agentbox.review", needs("review", r => r.mode === "clone", name =>
-    inTerminal(`review: ${name}`, ["review", name], `review ${name}`)));
+  cmd("agentbox.review", needs("review", r => r.mode === "clone", name => win
+    ? vscode.commands.executeCommand("agentbox.reviewFiles", name)
+    : inTerminal(`review: ${name}`, ["review", name], `review ${name}`)));
 
   cmd("agentbox.code", needs("open in VS Code", r => enabled(r), name => asTask(`code ${name}`, ["code", name])));
 
@@ -327,6 +338,7 @@ function activate(ctx) {
     vscode.workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration("agentbox")) poller.refresh(); }),
     vscode.window.onDidCloseTerminal(t => { for (const [k, v] of terminals) if (v === t) terminals.delete(k); }));
   register(ctx, provider, poller, new LogProvider());
+  registerReview(ctx, { runAgentbox, checkName, nameOf, pickProfile, provider });
   poller.setVisible(view.visible);
   if (!view.visible) poller.refresh();          // status bar and notifications start without the view
 }
