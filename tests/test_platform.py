@@ -104,6 +104,17 @@ class ProcessTests(unittest.TestCase):
                 p.kill()
             p.wait()
 
+    @unittest.skipUnless(sys.platform == "win32", "console windows")
+    def test_detached_childs_children_do_not_open_console_windows(self):
+        # The keepalive and bridge run console apps (sbx, git) with plain subprocess.run. If the detached
+        # process has no console, Windows gives each of those its own console and window.
+        probe = ("import ctypes; print(ctypes.windll.kernel32.GetConsoleWindow())")
+        child = (f"import subprocess, sys; print(subprocess.run([sys.executable, '-c', {probe!r}],"
+                 " capture_output=True, text=True).stdout.strip())")
+        r = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL, **ab.detached_popen_kwargs())
+        self.assertEqual(r.stdout.strip(), "0", "a detached process's child got a console window")
+
     def test_pid_of_only_returns_our_own_processes(self):
         # a pid file naming an unrelated live process must be rejected and removed
         with tempfile.TemporaryDirectory() as d:

@@ -278,11 +278,15 @@ def owned_by_me(path: Path) -> bool:
 
 
 def detached_popen_kwargs() -> dict:
-    """Popen kwargs that detach a child from this process and its terminal."""
+    """Popen kwargs that detach a child from this process and its terminal.
+
+    Windows: CREATE_NO_WINDOW gives the child its own console with no window, so it is not tied to our
+    terminal, and the console apps it starts (sbx, git, powershell) share that hidden console. Do not
+    add DETACHED_PROCESS: it overrides CREATE_NO_WINDOW and leaves the child with no console at all,
+    so every console app the keepalive or bridge starts opens a new terminal window."""
     if not IS_WIN:
         return {"start_new_session": True}
-    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-            | subprocess.CREATE_NO_WINDOW}
+    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
 
 
 def process_cmdline(pid: int) -> list[str]:
